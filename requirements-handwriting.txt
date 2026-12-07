@@ -1,0 +1,17 @@
+# Handwriting OCR (PDF Tools > OCR > Writing: Handwriting). Installed by setup.bat as an optional step:
+# if it fails, everything else still works. About 60-90 MB in all; the models come inside rapidocr.
+#
+# rapidocr itself is installed separately with --no-deps (setup.bat, build_exe.bat): it asks for
+# "opencv-python", but the app already has "opencv-python-headless" (needed by PDF -> Word). Both packages
+# write the same cv2 folder, so having both is fragile and costs ~100 MB; the headless one is all rapidocr
+# needs (tested). These are rapidocr's other requirements:
+pyclipper>=1.2.0
+Shapely>=1.7.1,!=2.0.4
+PyYAML
+tqdm
+omegaconf>=2.0,!=2.2.1
+requests
+colorlog
+six>=1.15.0
+onnxruntime>=1.18      # runs the models on the CPU, offline
+pyspellchecker>=0.8    # English dictionary: flags words that are probably misread (MIT, < 1 MB)

@@ -1,0 +1,25 @@
+Rangvo – an offline, open-source creator studio
+Copyright (C) 2026 Tanmoy Khatua
+https://github.com/rangvo/rangvo
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General
+Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details.
+
+You should have received a copy of the GNU Affero General Public License along with this program (the file LICENSE).
+If not, see <https://www.gnu.org/licenses/>.
+
+Third-party software
+--------------------
+Rangvo uses free and open-source libraries and programs, each under its own licence. The licence texts are in the
+`legal` folder, the fonts' licences next to the fonts in `assets/fonts`, and the icon set's licence in `assets/icons`.
+FFmpeg and mpv are not stored in this repository; `setup.bat` downloads them, and their licences (GPL) apply to them.
+
+Trademarks
+----------
+Product and company names mentioned in this project (for example in file-format and compatibility notes) are the
+trademarks of their respective owners. Their mention does not mean they endorse Rangvo.

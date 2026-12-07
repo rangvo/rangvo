@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="">
+    <div>
+      <div class="title">Rangvo</div>
+      <div id="status" class="status">Checking…</div>
+    </div>
+  </header>
+
+  <section class="actions">
+    <button id="video" class="primary">⬇ Download video from this page</button>
+    <button id="grab">🔗 Grab all links on this page</button>
+    <button id="images">🖼 Download all images on this page…</button>
+  </section>
+
+  <section>
+    <h2>Detected media on this tab</h2>
+    <ul id="media"><li class="empty">Play the video, then open this menu again.</li></ul>
+  </section>
+
+  <section class="settings">
+    <h2>Grab filters</h2>
+    <label class="row">Keep <input type="text" id="grabText" placeholder="words · -words to hide · re:expression"></label>
+    <label class="row">Images at least <input type="number" id="grabMinImg" min="0" step="50"> px</label>
+  </section>
+
+  <section class="settings">
+    <h2>Download button on videos</h2>
+    <label class="row">Show it <select id="buttonMode">
+      <option value="all">on all sites except the list</option>
+      <option value="allow">only on the sites in the list</option>
+      <option value="off">nowhere (right-click menu only)</option>
+    </select></label>
+    <label class="row">Sites <input type="text" id="sites" placeholder="e.g. youtube.com, example.org"></label>
+    <button id="thisSite" class="small"></button>
+  </section>
+
+  <section class="settings">
+    <h2>Browser downloads</h2>
+    <label><input type="checkbox" id="enabled"> Capture browser downloads</label>
+    <label><input type="checkbox" id="ask"> Show the app's dialog before downloading</label>
+    <label title="When a link you pasted into the app needs a login, the app asks this browser for that site's cookies (kept in the app's memory only)."><input type="checkbox" id="shareLogins"> Let the app use this browser's logins for links added in the app</label>
+    <label class="row">Ignore files smaller than <input type="number" id="minSizeKB" min="0" step="100"> KB</label>
+    <label class="row">Leave these types to the browser <input type="text" id="skipExts" placeholder="e.g. pdf, jpg"></label>
+    <details><summary>Advanced</summary>
+      <label class="row">App's HTTP port (only for older app versions) <input type="number" id="port" min="1024" max="65000"></label>
+    </details>
+  </section>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "updated": "2026-10-15",
+  "note": "Sources for Find Files, signed with the owner's key (scripts/sign_finder_catalog.py). Kinds: browser = a link opened in your browser with the search words; site = a website's search the app reads; searxng = a SearXNG server. {q} = the search words, {ft} = ' filetype:pdf' when a type is chosen.",
+  "sources": [
+    {"id": "core", "name": "CORE – open-access papers", "kind": "browser", "url": "https://core.ac.uk/search?q={q}", "what": "millions of free research papers", "types": ["any", "papers", "documents"]},
+    {"id": "base", "name": "BASE – academic search", "kind": "browser", "url": "https://www.base-search.net/Search/Results?lookfor={q}", "what": "university repositories worldwide", "types": ["any", "papers", "documents", "ebooks"]},
+    {"id": "hathitrust", "name": "HathiTrust – full view", "kind": "browser", "url": "https://babel.hathitrust.org/cgi/ls?q1={q}&anyall1=all&lmt=ft", "what": "books you can read in full online", "types": ["any", "ebooks", "documents"]},
+    {"id": "bing-files", "name": "Bing – files on the web", "kind": "browser", "url": "https://www.bing.com/search?q={q}{ft}", "what": "the whole web – check each website before you trust a file", "types": []},
+    {"id": "nasa-images", "name": "NASA Image and Video Library", "kind": "browser", "url": "https://images.nasa.gov/search?q={q}", "what": "free space pictures and videos", "types": ["any", "images", "video"]},
+    {"id": "pixabay", "name": "Pixabay", "kind": "browser", "url": "https://pixabay.com/images/search/{q}/", "what": "free pictures (Pixabay licence)", "types": ["any", "images"]}
+  ]
+}

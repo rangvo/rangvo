@@ -1,0 +1,31 @@
+# Rangvo – what this repository never stores
+.venv/
+build/
+dist/
+bin/
+engines/
+packs.ini
+packs.ini.applied
+*.spec
+__pycache__/
+*.pyc
+.pytest_cache/
+components-report.txt
+browser_extension_firefox.zip
+# secrets and private material
+.env
+*.env
+**/ipc.key
+keys/
+*.pem
+*.pfx
+*.p12
+tests/data/handwriting/
+tests/private_words.txt
+udp/finder_personal.py
+# local files
+*.log
+*.tmp
+models/
+*.onnx
+test_report.txt

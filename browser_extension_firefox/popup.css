@@ -1,0 +1,33 @@
+:root { --bg:#15171c; --panel:#1c1f26; --panel2:#232733; --border:#2e3342; --text:#e6e8ee; --muted:#8b93a7;
+        --accent:#4f8cff; --accent2:#7c5cff; --ok:#34c38f; --err:#f46a6a; }
+* { box-sizing: border-box; }
+body { width: 360px; margin: 0; background: var(--bg); color: var(--text); font: 13px "Segoe UI", system-ui, sans-serif; }
+header { display: flex; gap: 10px; align-items: center; padding: 12px 14px; background: var(--panel); border-bottom: 1px solid var(--border); }
+header img { width: 32px; height: 32px; }
+.title { font-weight: 700; font-size: 14px; }
+.status { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.status.ok { color: var(--ok); } .status.err { color: var(--err); }
+section { padding: 10px 14px; border-bottom: 1px solid var(--border); }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; }
+.actions { display: grid; gap: 8px; }
+button { width: 100%; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--panel2);
+         color: var(--text); font: inherit; cursor: pointer; text-align: left; }
+button:hover { border-color: var(--accent); }
+button.primary { background: linear-gradient(90deg, var(--accent), var(--accent2)); border: none; color: #fff; font-weight: 600; }
+ul { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow-y: auto; }
+li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+li:last-child { border-bottom: none; }
+li .info { flex: 1; min-width: 0; }
+li .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+li .meta { color: var(--muted); font-size: 11px; }
+li button { width: auto; padding: 4px 10px; text-align: center; }
+li.empty { color: var(--muted); display: block; }
+.settings label { display: block; margin: 6px 0; color: var(--text); }
+.settings label.row { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+input[type=number], input[type=text] { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+         border-radius: 5px; padding: 4px 6px; font: inherit; }
+input[type=number] { width: 80px; } input[type=text] { flex: 1; min-width: 0; }
+select { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 5px;
+         padding: 4px 6px; font: inherit; flex: 1; min-width: 0; }
+button.small { margin-top: 6px; padding: 5px 8px; font-size: 12px; }
+details { margin-top: 6px; color: var(--muted); } summary { cursor: pointer; }

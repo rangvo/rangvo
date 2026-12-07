@@ -1,0 +1,32 @@
+# Universal Downloader Pro - Python packages
+PySide6>=6.6
+httpx>=0.27
+yt-dlp>=2025.1.1
+imageio-ffmpeg>=0.5
+py7zr>=0.21
+pyzipper>=0.3.6
+QtAwesome>=1.3
+gallery-dl>=1.28        # run as a separate program (gallery_runner/), never imported by the app – Phase 37
+libtorrent>=2.0.9; python_version < "3.14"
+Pillow>=10.3
+pillow-heif>=0.18
+rawpy>=0.21
+PyMuPDF>=1.24
+qrcode>=7.4
+mpv>=1.0.7
+faster-whisper>=1.0  # Phase 56: speech to text and voice detection on this PC (MIT; models downloaded once)
+av>=12              # Phase 53: the video editor's compositor decodes with PyAV (it brings its own FFmpeg libraries)
+pychromecast>=14
+pdf2docx>=0.5.8
+python-docx>=1.1
+python-pptx>=1.0
+openpyxl>=3.1
+fonttools>=4.40
+opencv-python-headless>=4.8,<5   # (also used by the handwriting engine – one OpenCV for both)
+readability-lxml>=0.8.1  # Phase 37: finds the article on a news page (Apache-2.0; uses lxml)
+pyspellchecker>=0.8    # English dictionary (MIT, < 1 MB): picks the best reading of a blurry scan
+pyHanko>=0.25          # Phase 65: digital signatures in PDFs – sign and check (MIT; brings cryptography, asn1crypto)
+tzdata                 # Phase 65: time-zone data for the signing time on Windows (Apache-2.0)
+kokoro-onnx>=0.6        # Phase 91: the Reader's natural voice (MIT; Kokoro-82M Apache-2.0, downloaded once; brings onnxruntime, phonemizer GPL-3.0, espeakng-loader)
+ddgs>=9.16             # Phase 105: DuckDuckGo for Find Files' personal-use web search (MIT; brings primp) – optional
+comtypes>=1.4; sys_platform == "win32"   # Phase 96: the scanner (WIA) and Office spoken to directly – no PowerShell started (MIT)
