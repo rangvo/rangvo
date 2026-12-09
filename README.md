@@ -64,12 +64,6 @@ OpenCV and Pillow. Their licences are listed in the [`legal`](legal) folder and 
 Please use [GitHub Issues](https://github.com/rangvo/rangvo/issues): say what you did, what you expected and what
 happened, and add your Rangvo version from **About**. For a security problem, see [SECURITY.md](SECURITY.md).
 
-<img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/01744e33-416b-47c6-8dde-ebec993dbe11" />
-
-<img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/6f71ae1d-1091-4143-a0b8-4019fe005ff9" />
-
-<img width="1920" height="1032" alt="image" src="https://github.com/user-attachments/assets/a6368a5c-7c49-42ac-91ec-69f892a7ffa1" />
-
 
 
 
