@@ -26,6 +26,24 @@ Windows 10 / 11, 64 bit · free and open source (AGPL-3.0) · [all versions and 
 - **Fix a video in one click**, or cut it on a multi-track timeline with captions
 - **Read** books, PDFs and comics, or have them read aloud
 
+## Show only the tools you need
+
+Rangvo has many tools, but you don't have to look at all of them. Choose them when you install, or any time later in
+**Settings → Features & engines**. The pages you don't tick leave the menu.
+
+<img src="screenshots/choose_tools.png" width="820" alt="Rangvo's menu with everything, with Reader and PDF, with Media, and with a choice of one's own">
+
+| Start from | Pages in the menu |
+|---|---|
+| **Everything** | all eight |
+| **Reader & PDF** | PDF Tools, Library & Reader |
+| **Media** or **Creator** | Downloads, Link Grabber, Find Files, Video & Audio, Images, Player |
+| **Your own choice** | tick Downloader, Player, Reader, PDF Tools, Converter and Video editor as you like |
+
+- A hidden tool is not lost: tick it again and its page comes back, with everything you made.
+- It still works when a file needs it. A song opens in the Player even if the Player is not in your menu.
+- **What it does not do:** it doesn't make the download or the space on your disk smaller. Every tool comes with the program.
+
 ## What is in it
 
 | Page | What you can do | Works offline |
