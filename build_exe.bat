@@ -145,20 +145,6 @@ if defined RANGVO_SIGN_PFX if defined SIGNTOOL (
 rem Phase 26: publish the SHA-256 of the program, so a copy can be checked (signed or not)
 powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 'dist\%NAME%\%NAME%.exe').Hash | Out-File -Encoding ascii 'dist\%NAME%\SHA256.txt'"
 
-rem Phase 26: an installer, if the free Inno Setup 6 is installed (https://jrsoftware.org/isdl.php)
-set "ISCC="
-if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
-if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
-if defined ISCC (
-    echo Building the installer...
-    "%ISCC%" /Q installer\UniversalDownloaderPro.iss
-    if errorlevel 1 echo [i] The installer could not be built - the program folder in dist\ still works.
-    if defined RANGVO_SIGN_PFX if defined SIGNTOOL for %%f in (dist\Rangvo-Setup-*.exe) do "%SIGNTOOL%" sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "%RANGVO_SIGN_PFX%" /p "%RANGVO_SIGN_PASS%" "%%f"
-    %VPY% scripts\make_winget_manifest.py
-) else (
-    echo [i] No installer built: install the free Inno Setup 6 to get dist\Rangvo-Setup-^<version^>.exe
-)
-
 rem 9 Dec 2026: the zip to attach to the GitHub release (the whole dist\Rangvo folder - Rangvo.exe alone does not run).
 rem Only for a public build whose source package was made.
 if exist "dist\%NAME%-%RELEASE%-windows.zip" del /q "dist\%NAME%-%RELEASE%-windows.zip"
@@ -167,6 +153,15 @@ if /i not "%~1"=="personal" if not defined NOSHARE (
     %VPY% scripts\make_release_zip.py "dist\%NAME%" "dist\%NAME%-%RELEASE%-windows.zip"
     if errorlevel 1 echo [!] The release zip could not be made.
 )
+
+rem Phase 26: an installer, if the free Inno Setup 6 is installed (https://jrsoftware.org/isdl.php).
+rem 1 Jan 2027: after the zip (it needs files.json, or "Update Rangvo" couldn't work in an installed copy), from exactly the zip's files
+if exist "dist\%NAME%-%RELEASE%-setup.exe" del /q "dist\%NAME%-%RELEASE%-setup.exe"
+if /i not "%~1"=="personal" if not defined NOSHARE (
+    %VPY% scripts\make_setup.py
+    if exist "dist\%NAME%-%RELEASE%-setup.exe" %VPY% scripts\make_winget_manifest.py "dist\%NAME%-%RELEASE%-setup.exe"
+)
+if defined RANGVO_SIGN_PFX if defined SIGNTOOL if exist "dist\%NAME%-%RELEASE%-setup.exe" "%SIGNTOOL%" sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "%RANGVO_SIGN_PFX%" /p "%RANGVO_SIGN_PASS%" "dist\%NAME%-%RELEASE%-setup.exe"
 
 echo Creating desktop shortcut...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^

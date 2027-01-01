@@ -1,23 +1,30 @@
 # Rangvo
 
-**A free, open-source, offline studio for Windows: edit PDFs and scans, download, watch, read, convert and edit video – in one app.**
+**The all-in-one offline toolkit for Windows: PDFs and scans, photos for forms, downloads, videos and books, in one free app.**
 
-Rangvo runs on your own PC. No account, no subscription, no adverts, no watermark, and your files stay with you.
+Made for students, offices and everyday Windows users. Rangvo runs on your own PC: no account, no subscription, no adverts, no
+watermark, and your files stay with you.
 
-[**Download the newest version**](https://github.com/rangvo/rangvo/releases) · Windows 10 / 11, 64 bit · free (AGPL-3.0)
+### [⬇ Download the setup file](https://github.com/rangvo/rangvo/releases/download/v0.9.1-preview/Rangvo-0.9.1-preview-setup.exe)
 
-> **Preview.** Rangvo is used every day, but it is still young. If something goes wrong, please
-> [tell us](https://github.com/rangvo/rangvo/issues).
+Windows 10 / 11, 64 bit · free and open source (AGPL-3.0) · [all versions and the zip](https://github.com/rangvo/rangvo/releases) · [what Windows asks at the first start](#install)
+
+> **Preview.** Rangvo is young: it is good for trying out, and not yet for the only copy of something important. Keep your original
+> file, and look at the result before you hand it in. If something goes wrong, please [tell us](https://github.com/rangvo/rangvo/issues).
+
+| Change a word in a scanned page | Make a photo fit a form |
+|---|---|
+| <img src="screenshots/edit_scan.gif" width="460" alt="A word in a scanned letter is changed and keeps the look of the print"> | <img src="screenshots/photo_form.gif" width="300" alt="A large photo becomes 3.5 by 4.5 cm and smaller than 50 KB"> |
 
 ## What people use it for
 
-- **Change the text of a scanned page or a PDF**, in English, Hindi or Bengali, so that it still looks like the page
-- **Move or remove a stamp, a seal, a signature or a border** on a scan and keep clean paper behind it
+- **Make pictures the size a form asks for** ("not bigger than 50 KB", "3.5 × 4.5 cm")
+- **Correct the text of your own scanned page or PDF**, in English, Hindi or Bengali, so that it still looks like the page
+- **Clean up a scan**: straighten it, move its parts, take away marks, and keep clean paper behind them
 - **Turn a photo of a table into a real table**, and a PDF into a Word file
 - **Download** videos, files, playlists and torrents, and find free, legal books and papers
 - **Fix a video in one click**, or cut it on a multi-track timeline with captions
 - **Read** books, PDFs and comics, or have them read aloud
-- **Make pictures the size a form asks for** ("not bigger than 50 KB", "3.5 × 4.5 cm")
 
 ## What is in it
 
@@ -62,11 +69,16 @@ These are pictures of the app itself, with made-up files.
 
 ## Install
 
-1. Open [Releases](https://github.com/rangvo/rangvo/releases) and download the file that ends in **`-windows.zip`** (about 500 MB).
-2. Unzip the **whole** file (right-click → *Extract All*) and start **`Rangvo.exe`** in the `Rangvo` folder. It doesn't work without the
-   files beside it.
-3. The program is not code-signed yet, so Windows may say *"Windows protected your PC"*. Click *More info* → *Run anyway* only if the file
-   came from this page; you can compare its SHA-256 with the one in the release notes.
+1. Download the **[setup file](https://github.com/rangvo/rangvo/releases/download/v0.9.1-preview/Rangvo-0.9.1-preview-setup.exe)** (about 370 MB) and open it. It needs no
+   administrator rights and is removed again like any other program (Windows Settings → Apps).
+2. Windows may say *"Windows protected your PC"*. It says this about new programs that are not code-signed, and Rangvo isn't signed yet.
+   Click *More info* → *Run anyway* only if the file came from this page.
+3. Start **Rangvo** from the Start menu.
+
+**Without installing:** take the file that ends in **`-windows.zip`** from [Releases](https://github.com/rangvo/rangvo/releases) (about 500 MB), unzip the **whole** file
+(right-click → *Extract All*) and start `Rangvo.exe` in the `Rangvo` folder. It doesn't work without the files beside it.
+
+*For the careful:* the SHA-256 of both files is in the release notes.
 
 **What your PC needs:** Windows 10 or 11 (64 bit), 8 GB of memory is a good size, and about 2 GB of free disk space. No
 graphics card is needed; one makes video quicker.
@@ -127,12 +139,13 @@ Tests: `run_tests.bat` (close Rangvo first). A few need files that are not in th
 
 ## Use it responsibly
 
-Rangvo is a tool. Download, record and convert only what you have the right to: content that is yours, freely licensed, in the public
+Rangvo is a tool. Change only documents that are yours to change; never use it to alter a certificate, an official paper or somebody
+else's signature. Download, record and convert only what you have the right to: content that is yours, freely licensed, in the public
 domain, or that the owner allows you to save. Respect each website's terms of use and the copyright laws of your country.
 
 ## Licence
 
-Copyright © 2026 Tanmoy Khatua.
+Copyright © 2026–2027 Tanmoy Khatua.
 
 Rangvo is free software under the **GNU Affero General Public License, version 3 or (at your option) any later version**. See
 [LICENSE](LICENSE) and [NOTICE](NOTICE). You may use, study, change and share it; copies and changed versions must stay under the same

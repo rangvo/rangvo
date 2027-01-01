@@ -25,21 +25,26 @@
 AppId={{6B8E2A41-3C55-4E8B-9D3A-0F5C2B7D9E11}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=Tanmoy
+AppPublisher=Tanmoy Khatua
+AppPublisherURL=https://github.com/rangvo/rangvo
+AppSupportURL=https://github.com/rangvo/rangvo/issues
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 ; (Phase 77: an earlier copy's Start-menu folder was "Universal Downloader Pro" – Inno would reuse it; the new name)
 UsePreviousGroup=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; (1 Jan 2027: no question "for me or for all users" at the start – Rangvo is installed for one user)
+PrivilegesRequiredOverridesAllowed=commandline
 OutputDir=..\dist
+; (scripts\make_setup.py gives the file the release's name: Rangvo-0.9.1-preview-setup.exe)
 OutputBaseFilename=Rangvo-Setup-{#AppVersion}
 VersionInfoProductName={#AppName}
 VersionInfoVersion={#AppVersion}
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 Compression=lzma2
+LZMAUseSeparateProcess=yes
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
@@ -96,7 +101,7 @@ Filename: "{app}\{#AppExe}"; Description: "Start {#AppName}"; Flags: nowait post
 
 [UninstallRun]
 ; (removes the app's registry entries before its files go)
-Filename: "{app}\{#AppExe}"; Parameters: "--cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "RangvoCleanup"
+Filename: "{app}\{#AppExe}"; Parameters: "--cleanup"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RangvoCleanup"
 
 [UninstallDelete]
 ; (Phase 74: the packs chosen in the installer, and the copy the app renamed after applying it)
@@ -107,3 +112,30 @@ Type: filesandordirs; Name: "{app}\engines"
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\_update"
 Type: files; Name: "{app}\files.json"
+
+[Code]
+// 1 Jan 2027: removed while Rangvo still runs (often only beside the clock), Windows keeps every file in use and says nothing.
+// So the uninstaller asks for it to be closed first; without a window to ask in, it stops and removes nothing.
+function StillRunning(): Boolean;
+var
+  F: TFileStream;
+  P: String;
+begin
+  Result := False;
+  P := ExpandConstant('{app}\{#AppExe}');
+  if FileExists(P) then
+    try
+      F := TFileStream.Create(P, fmOpenReadWrite or fmShareExclusive);
+      F.Free;
+    except
+      Result := True;
+    end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while Result and StillRunning() do
+    Result := SuppressibleMsgBox('Rangvo is still running.' + #13#10#13#10 + 'Please close it first. If you don''t see its window: right-click its icon beside the clock, then Exit. After that, click Retry.',
+      mbInformation, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+end;
