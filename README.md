@@ -3,7 +3,7 @@
 **The all-in-one offline toolkit for Windows: PDFs and scans, photos for forms, downloads, videos and books, in one free app.**
 
 Made for students, offices and everyday Windows users. Rangvo runs on your own PC: no account, no subscription, no adverts, no
-watermark, and your files stay with you.
+watermark. Your files are worked on inside your PC. **Show only the tools you use**, and hide the rest.
 
 ### [⬇ Download the setup file](https://github.com/rangvo/rangvo/releases/download/v0.9.1-preview/Rangvo-0.9.1-preview-setup.exe)
 
@@ -48,7 +48,7 @@ Rangvo has many tools, but you don't have to look at all of them. Choose them wh
 
 | Page | What you can do | Works offline |
 |---|---|---|
-| **Downloads** | Files, videos, playlists, torrents; pause and resume, queues, scheduler, speed limits. Repairs itself when a website has changed | needs the internet |
+| **Downloads** | Files, videos, playlists, torrents; pause and resume, queues, scheduler, speed limits. When a website has changed, Rangvo can fetch a newer yt-dlp and try once more; that often helps, not always | needs the internet |
 | **Link Grabber** | Collect links from a page, a website, a playlist or copied text; *Take exactly this* – point at one thing in your browser | needs the internet |
 | **Find Files** | Search open libraries and public-domain collections in many languages; choose your own sources | needs the internet |
 | **Video & Audio** | *Quick edit*: one-click fixes. *Editor*: tracks, captions that follow the speech, colour page, sound mix, transitions, proxies. *Convert*: many files at once, compress, trim, merge, GIF, burn in subtitles | yes |
@@ -63,7 +63,7 @@ offline from then on.*
 
 ### PDF Tools
 
-- **Edit**: text in its own font, size and colour; text **on a scan** in the look of the print; pictures, drawings, stamps and seals as
+- **Edit**: text in its own font, size and colour (or the closest font, if the PDF holds only a part of its own); text **on a scan** in the look of the print; pictures, drawings, stamps and seals as
   objects you can move, turn, copy or delete; find and replace; spelling as you type; crop the page
 - **Pages**: reorder, merge, split, rotate, extract, number, headers and footers, Bates numbers, booklets
 - **Read scans (OCR)**: printed English, Hindi, Bengali and more; make a scan searchable
@@ -72,7 +72,7 @@ offline from then on.*
 - **Protect**: password, redact (the words are really gone), compare two versions, compress
 - **Scan** from your scanner and straighten, clean and crop what you scanned
 
-Three looks (Clean, Dark, Paper), keyboard shortcuts for everything – `Ctrl + 1` … `Ctrl + 8` open the pages in the menu's order,
+Three looks (Clean, Dark, Paper), keyboard shortcuts for the common tools – `Ctrl + 1` … `Ctrl + 8` open the pages in the menu's order,
 `Ctrl + K` finds any tool – and a layout that fits a 1366 × 768 screen.
 
 ## How it looks
@@ -88,10 +88,10 @@ These are pictures of the app itself, with made-up files.
 ## Install
 
 1. Download the **[setup file](https://github.com/rangvo/rangvo/releases/download/v0.9.1-preview/Rangvo-0.9.1-preview-setup.exe)** (about 370 MB) and open it. It needs no
-   administrator rights and is removed again like any other program (Windows Settings → Apps).
+   administrator rights and is removed again like any other program (Windows Settings → Apps). Close Rangvo before you remove it.
 2. Windows may say *"Windows protected your PC"*. It says this about new programs that are not code-signed, and Rangvo isn't signed yet.
    Click *More info* → *Run anyway* only if the file came from this page.
-3. Start **Rangvo** from the Start menu.
+3. Pick the tools you want in your menu, or keep *Everything*. Then start **Rangvo** from the Start menu.
 
 **Without installing:** take the file that ends in **`-windows.zip`** from [Releases](https://github.com/rangvo/rangvo/releases) (about 500 MB), unzip the **whole** file
 (right-click → *Extract All*) and start `Rangvo.exe` in the `Rangvo` folder. It doesn't work without the files beside it.
@@ -104,13 +104,23 @@ graphics card is needed; one makes video quicker.
 ## Update
 
 Settings → Updates & health → **Check for a new Rangvo** → **Update**. Only what has changed is downloaded. Every file is checked with a
-signature, and if a new version doesn't start, the old one comes back by itself. Rangvo never looks for updates without you.
-*(The very first version, 0.9 of 9 December 2026, can't do this yet: download the newest one by hand once.)*
+signature, and if a new version doesn't start, the old one is meant to come back by itself. Rangvo never looks for a new Rangvo without you.
+
+*This button is new in 0.9.1. We have tested it on our own PC, but it has not yet brought a real new version to anybody: that happens with
+the next release. If it ever fails, download the setup file again. Version 0.9 of 9 December 2026 doesn't have the button.*
 
 ## Privacy
 
-There is no account, no telemetry and no server of ours. Rangvo connects to the internet only for what you ask it to do. Everything it can
-contact is listed in [PRIVACY.md](PRIVACY.md).
+There is no account, no telemetry and no server of ours. Your PDFs, scans, photos and videos are not uploaded to be worked on. Besides what
+you ask for (a download, a search, a stream) and the extras that are fetched once (marked ¹ above), these things go online:
+
+| What | When | What is sent | How to switch it off |
+|---|---|---|---|
+| A look for newer download engines (yt-dlp, gallery-dl) | at a start, at most once a day | nothing about you | Settings → Features & engines → *Only when I ask* |
+| Popular books, book news, descriptions of your books | when you open the Library (it says so the first time) | the **titles and authors** of books on your shelf, to Open Library and Wikipedia | Settings → Library → *Online parts* |
+| Google Gemini for reading handwriting or asking a book | only if you enter your own key and agree | the page, or your question with passages of the book | don't choose it: both also work on your PC |
+
+Everything Rangvo can contact is listed in [PRIVACY.md](PRIVACY.md).
 
 ## What Rangvo does not have yet, and who has it
 
@@ -119,7 +129,8 @@ We would rather tell you now than let you find out later.
 | Not in Rangvo | Where you find it |
 |---|---|
 | Versions for Mac, Linux or phones | [VLC](https://www.videolan.org/), [Free Download Manager](https://www.freedownloadmanager.org/), [calibre](https://calibre-ebook.com/), [Stirling PDF](https://www.stirling.com/), [Kdenlive](https://kdenlive.org/) run on several systems |
-| A chat that answers questions about any PDF and edits it by request | [Adobe Acrobat](https://www.adobe.com/acrobat.html), [Foxit PDF Editor](https://www.foxit.com/), [PDFgear](https://www.pdfgear.com/) |
+| Menus in Hindi, Bengali or another language: Rangvo's own menus are in English only | [VLC](https://www.videolan.org/), [calibre](https://calibre-ebook.com/), [Stirling PDF](https://www.stirling.com/) have many |
+| A chat that changes a PDF by request (the Reader can answer questions about a book, with the pages named) | [Adobe Acrobat](https://www.adobe.com/acrobat.html), [Foxit PDF Editor](https://www.foxit.com/), [PDFgear](https://www.pdfgear.com/) |
 | Sending a document to others for signature and following it | [Adobe Acrobat](https://www.adobe.com/acrobat.html) |
 | PDF tools on your own server for a team | [Stirling PDF](https://www.stirling.com/) |
 | Plug-ins for file hosters with waiting times and captchas | [JDownloader](https://jdownloader.org/) |
@@ -135,8 +146,11 @@ We would rather tell you now than let you find out later.
 ## Known problems
 
 - Handwriting, and blurred Hindi or Bengali print, can be read wrongly. Look at what was read before you rely on it.
+- The window can stand still for a moment, mostly well under a second, for example while a big library or a scan opens.
 - The first start on a slow disk can take a while.
 - The download is big, because every engine is inside.
+- Rangvo is not code-signed, so Windows warns at the first start.
+- It is made by one person and is not yet tried on many different PCs. Your report really helps.
 
 ## Run it from the source
 
@@ -150,10 +164,12 @@ Tests: `run_tests.bat` (close Rangvo first). A few need files that are not in th
 ## Questions
 
 **Is Rangvo really free?** Yes. No paid version, no trial, no watermark, no adverts.
-**Does it send my files anywhere?** No. PDFs, scans, photos and videos are worked on inside your PC.
+**Does it send my files anywhere?** Not to work on them: PDFs, scans, photos and videos stay inside your PC. Only if you choose Google
+Gemini with your own key is a page sent to Google, and Rangvo asks you first. The Library looks up book titles online; see [Privacy](#privacy).
 **Can it edit a scanned PDF?** Yes: open it in PDF Tools → Edit, make the text editable and type.
-**Does it work without internet?** Everything except downloading, searching and streaming.
-**Which languages can it read from a scan?** English, Hindi and Bengali are looked after most; many others can be added.
+**Does it work without internet?** Yes, except downloading, searching, streaming and the extras that are fetched once (marked ¹ above).
+**Can I hide the tools I don't need?** Yes: [Show only the tools you need](#show-only-the-tools-you-need).
+**Which languages can it read from a scan?** English, Hindi and Bengali are looked after most; many others can be added. The menus are in English.
 
 ## Use it responsibly
 

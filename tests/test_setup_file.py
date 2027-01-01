@@ -48,3 +48,21 @@ def test_the_words_on_github_fit_the_version():
     a = [x for x in (pub / "about.txt").read_text(encoding="utf-8").splitlines() if x.strip()]
     assert len(a) == 2 and len(a[0]) <= 350 and len(a[1].split()) <= 20
     assert {"{setup}", "{zip}", "{setup_mb}", "{zip_mb}"} <= set(re.findall(r"\{\w+\}", (pub / "download.md").read_text(encoding="utf-8")))
+
+
+def test_the_readme_says_what_the_tool_choice_really_does():
+    """1 Jan 2027: the choice of tools was missing in the README; what it says now is read from the app's own list."""
+    readme = APP.parent / "publish" / "public" / "README.md"
+    if not readme.is_file():
+        readme = APP / "README.md"                                             # (the public copy has it beside udp)
+    text = readme.read_text(encoding="utf-8")
+    from udp import packs
+    names = {"downloads": "Downloads", "grabber": "Link Grabber", "search": "Find Files", "video": "Video & Audio", "images": "Images",
+             "pdf": "PDF Tools", "player": "Player", "library": "Library & Reader"}
+    part = text[text.index("## Show only the tools you need"):text.index("## What is in it")]
+    for key in ("reader_pdf", "media", "creator"):
+        title, members = packs.PRESETS[key]
+        row = next(x for x in part.splitlines() if x.startswith("| ") and f"**{title}**" in x).split("|")[2]
+        shown = {names[p] for m in members for p in packs.BY_ID[m].pages if p in names}
+        assert shown == {x.strip() for x in row.split(",")}, (title, shown)
+    assert "Features & engines" in part and "doesn't make the download" in part

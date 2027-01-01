@@ -15,7 +15,7 @@ no analytics**: nothing about you or your use of the app is sent to the develope
   whether the side menu folds in the Editor (a yes / no).
 * The log (`udp.log`) and the **crash reports** (`crash\report-*.txt`, Phase 77). A crash report is written when
   the app crashes or doesn't close normally; it stays in the app's data folder. It is never sent.
-* **Phase 107**: Popular now also asks Open Library for books on the subjects your shelves share most (the subject names – "detective and mystery stories" – not your titles) and Gutendex (gutendex.com, Project Gutenberg's free catalogue) for the most downloaded books – nothing about you. **Behind your books → Google News** (on by default; Settings → Library) sends the titles and authors of the books you're reading to Google News – switch it off there. Nothing else is new.
+* **Phase 107**: Popular now also asks Open Library for books on the subjects your shelves share most (the subject names – "detective and mystery stories" – not your titles) and Gutendex (gutendex.com, Project Gutenberg's free catalogue) for the most downloaded books – nothing about you. *(The choice "also Google News" in Settings → Library does nothing in the public version: that part is left out of it, and no titles are sent to Google News.)* Nothing else is new.
 * **Phase 106.1** sends nothing new. Every request now names the app `Rangvo/<version>` (some named it "UniversalDownloaderPro"); your optional contact still goes to Wikimedia only – Wikimedia now refuses apps without one, and the app says so instead of inventing one. Crash reports leave out Windows exceptions a library caught itself. When DuckDuckGo finds nothing, the same search words are sent to it once more to see whether it showed its robot check.
 * **Phase 106** sends and keeps nothing new (the status bar reads only what the page on screen shows).
 * **Phase 105** (Find Files): the files a search found are kept **7 days** in `finder_cache.db` in the app's data
@@ -74,7 +74,16 @@ no analytics**: nothing about you or your use of the app is sent to the develope
 
 The data folder: Settings → Updates & health → *Where the space goes* (double-click a row to open it).
 
-## What connects to the internet – and only when you use it
+## What connects to the internet
+
+Almost all of it happens only when you use that tool. Two things start by themselves, and both can be switched off:
+
+* **A look for newer engines** (yt-dlp, gallery-dl): at a start of Rangvo, at most once a day. Settings → Features & engines → *Only when I ask*
+  stops it. Nothing about you is sent.
+* **The online parts of the Library**: when you open the Library, popular books and book news are loaded, and the **titles and authors of
+  books on your shelf** are looked up at Open Library and Wikipedia. Rangvo says so the first time; Settings → Library → *Online parts of the
+  Library* switches each of them off.
+
 
 | What | Where it connects | Why |
 |---|---|---|
