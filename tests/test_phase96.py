@@ -8,18 +8,16 @@ from PIL import Image, ImageDraw, ImageFont
 
 from udp import docscan as ds
 from udp import dewarp
+from udp.tools import resource_path
 
 WORDS = ("the court may grant a temporary injunction where any property in dispute is in danger of being wasted "
          "damaged or alienated by any party to the suit or wrongfully sold in execution of a decree").split()
 
 
 def _font(size):
-    for name in ("DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf"):
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            continue
-    return ImageFont.load_default()
+    """The app's own font – there on every PC. (Phase 132: it looked for "Arial.ttf", Windows has "arial.ttf": the page
+    was drawn with Pillow's 10-pixel letters there, whatever `size` said.)"""
+    return ImageFont.truetype(str(resource_path("assets/fonts/Inter-Regular.ttf")), size)
 
 
 def page_of_text(w=1400, h=1900, size=30, lines=30, faint_from=None):

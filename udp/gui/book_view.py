@@ -76,6 +76,13 @@ def _texture(kind: str) -> QImage | None:
     return _TEXTURES[kind]
 
 
+def warm(kind: str) -> None:
+    """Phase 143: the paper's grain made in a thread when the Reader is made, not while the first book opens (9,000 specks)."""
+    import threading
+    if kind not in _TEXTURES:
+        threading.Thread(target=_texture, args=(kind,), daemon=True, name="paper-grain").start()
+
+
 def paper_image(img: QImage, kind: str) -> QImage:
     """The rendered page on the chosen paper: its tone multiplied in (print stays dark) and its texture over it."""
     pp = paper(kind)

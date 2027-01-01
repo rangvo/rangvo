@@ -105,6 +105,7 @@ class Settings:
     player_jump_medium: int = 60         # seconds (Ctrl+← / Ctrl+→)
     player_fs_osc: bool = False          # full screen: mpv's own small control bar instead of the app's
     player_resume: bool = True           # Phase 64: files and web videos continue where you stopped
+    player_next_episode: bool = True     # Phase 145b: the next part of a series starts by itself (8 s, Cancel)
     iptv_sources: list = field(default_factory=list)  # [{name, kind: m3u|xtream, url, user, password, epg}]
     iptv_favorites: list = field(default_factory=list)  # channel keys
     iptv_recent: list = field(default_factory=list)
@@ -118,6 +119,7 @@ class Settings:
     opensubtitles_password: str = ""
     # PDF tools
     ocr_languages: list = field(default_factory=lambda: ["eng"])
+    scan_languages: list = field(default_factory=list)   # Phase 129: Edit's "Languages…" for scans; [] = found by itself
     ocr_quality: str = "fast"            # fast | best (bigger language files, a bit more accurate)
     ocr_writing: str = "printed"         # printed (Tesseract) | handwriting (PP-OCR)
     ocr_engine: str = "auto"             # Phase 75: printed text – auto (Tesseract, PaddleOCR when it reads badly) |
@@ -134,6 +136,7 @@ class Settings:
     ask_gemini_consent: bool = False     # Phase 91: the user agreed that Ask sends the question + passages to Google
     prebuild_pages: bool = True          # Phase 92: the heavy pages are made in idle time (they open at once)
     next_steps: bool = True              # Phase 93: a finished download / recording offers the usual next steps
+    downloads_after_add: bool = False    # 30 Dec 2026: adding links opens the Downloads page (False: you stay where you are)
     welcome_shown: bool = False          # Phase 93: the first-run card was shown
     rights_note_seen: bool = False       # Phase 93: the one-line "download only what you may" note was shown
     # handwriting: which reader, and the free AI options (see udp/ai_reader.py)
@@ -160,6 +163,8 @@ class Settings:
     busy_kbps: int = 100                 # the speed limit while busy, for "slow"
     browser_logins: bool = True          # links added in the app: ask the browser extension for that site's
     #                                      cookies when the download starts (memory only – udp/browser_link.py)
+    auto_retry: bool = True              # Phase 134: a short problem (connection, busy server) is tried again by itself
+    open_check_pages: bool = True        # Phase 134: a page with a "are you a person?" check opens in the browser
     mark_of_web: bool = True             # Phase 26: mark downloaded files "from the internet" like a browser does,
     #                                      so Windows SmartScreen / Office Protected View warn before they run
     lan_allow_public: bool = False       # Phase 26: also run the phone remote / DLNA server on networks Windows
@@ -218,7 +223,8 @@ class Settings:
     scan_presets: dict = field(default_factory=dict)   # Phase 33: Scan & enhance – your saved option sets by name
     scan_last: dict = field(default_factory=dict)      # Phase 96: the scan window's last choices (opened with them)
     pdf_page_panel: bool = True     # Phase 34: Edit text & pictures shows the page thumbnails beside the page
-    pdf_objects_list: bool = True   # Phase 68: Edit text & pictures shows the "On this page" list of objects
+    pdf_layers_open: bool = False   # 31 Dec 2026: Edit text & pictures shows the "On this page" list (closed until you open it once;
+    #                                 it was `pdf_objects_list`, open for everybody)
     pdf_groups_open: bool = True    # Phase 71: PDF Tools' tool groups stay open (False: one group at a time)
     pdf_last_dir: str = ""          # Phase 60: the PDF tools' and Scan & enhance's "open" windows start here
     sign_with: str = ""             # Phase 65: the last certificate used – a .pfx path, or "token:<driver>|<token>|<id>"
@@ -228,16 +234,19 @@ class Settings:
     review_colour: str = "Yellow"   # Phase 76: the colour of new comments (pdf_review.COLORS)
     fill_colour: str = "Blue ink"   # Phase 76: Fill & sign – Blue ink | Black
     sign_picture: str = ""
-    record_clicks: bool = False     # Phase 66: Screen Recorder – rings where the mouse is clicked
+    record_clicks: bool = False     # Phase 66: rings where the mouse is clicked
     rec_pill_pos: list = field(default_factory=list)   # Phase 99: where you dragged the REC pill ([x, y]; [] = bottom-centre)
     rec_pill_hidden: bool = True    # Phase 99: the REC pill kept out of the recording (Windows 10 2004 and later)
     burn_style: dict = field(default_factory=dict)   # Phase 66: Burn in subtitles – the last look chosen
     editor_gpu_decode: bool = False  # Phase 58: the video editor's monitor decodes with the graphics card
     editor_auto_render: bool = False  # Phase 58: the editor renders heavy parts by itself while idle
+    editor_colour_place: str = "right"   # 30 Dec 2026: the colour controls "right" of the picture or "below" it
     editor_fold_nav: bool = True    # Phase 89: the side menu folds to its icons while the Editor is open
-    editor_beta_note: bool = True   # 7 Dec 2026: the Editor's "Beta" note above it (its ✕ hides it for good)
     pdf_fold_nav: bool = True       # Phase 99: … and while PDF Tools is open (its three columns need the room)
     reader_fold_nav: bool = True    # Phase 110: … and while a book is open in the Reader
+    downloads_sort: list = field(default_factory=list)   # Phase 139: the Downloads list's order: [column, down]
+    small_fold_nav: bool = True     # Phase 138: … and while the window is too small for the menu and a page
+    menu_hidden: bool = False       # Phase 138: the side menu hidden (Ctrl+\) – the left edge slides it in
     pdf_note_open: bool = False     # Phase 100: the Edit tool's font note shown in full (else its one line)
     pdf_background_open: bool = False   # Phase 100: the objects list's "Background boxes" group open
     open_finished_in: str = "rangvo"   # Phase 102: a finished download opens in "rangvo" (Player, Reader…) or "windows"

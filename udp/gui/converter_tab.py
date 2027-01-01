@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit, QListWidget, QMenu, QMessageBox, QProgressBar,
-                               QPushButton, QRadioButton, QSpinBox, QSplitter, QStackedWidget,
+                               QPushButton, QRadioButton, QSpinBox, QScrollArea, QSizePolicy, QSplitter, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from .help_tips import moved_to_help  # Phase 88: the explanations live in Settings → Help & tips
@@ -18,6 +18,7 @@ from ..converter import (OPERATIONS, PRESETS, ConverterQueue, available_gpu_enco
                          parse_time)
 from . import pathlist, ready, theme
 from .bridge import run_in_thread
+from .download_rows import OneLine
 
 MEDIA_FILTER = ("Media files (*.mp4 *.mkv *.webm *.avi *.mov *.flv *.wmv *.m4v *.ts *.3gp *.mp3 "
                 "*.m4a *.aac *.flac *.wav *.ogg *.opus *.wma *.gif *.jpg *.jpeg *.png *.webp *.bmp);;"
@@ -104,6 +105,8 @@ class ConverterTab(QWidget):
         left = QVBoxLayout()
         left.addWidget(QLabel("Files  (drag & drop)"))
         left.addWidget(self.files, 1)
+        from .empty_note import EmptyNote
+        self.empty_note = EmptyNote(self.files, "file-video-outline", "No files yet – drop some here", "Add files…", add.click)
         left.addLayout(frow)
 
         # operation + options
@@ -123,15 +126,24 @@ class ConverterTab(QWidget):
         orow = QHBoxLayout()
         orow.addWidget(self.out)
         orow.addWidget(ob)
-        self.gpu_label = QLabel("Checking GPU…", objectName="hint")
-        start = QPushButton(theme.icon("play", "#ffffff"), "Start", objectName="primary")
+        self.gpu_label = OneLine("Checking GPU…", objectName="hint")       # (Phase 142: a long reason made the window wider)
+        start = QPushButton(theme.icon("play", "ON_ACCENT"), "Start", objectName="primary")
         start.clicked.connect(self._start)
         ready.needs(start, lambda: self.files.count() >= (2 if self.op.currentData() == "merge" else 1),
                     "Add files first")
 
         right = QFormLayout()
         right.addRow("Operation", self.op)
-        right.addRow(self.stack)
+        # Phase 141: the tallest of the options pages made the whole window 796 px high on a 768 screen – they scroll
+        self.stack_area = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        self.stack_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.stack_area.setWidget(self.stack)
+        self.stack_area.setMinimumSize(self.stack.minimumSizeHint().width() + 12, 110)
+        self.stack_area.viewport().setAutoFillBackground(False)
+        self.stack.setAutoFillBackground(False)
+        right.addRow(self.stack_area)
+        self.stack.currentChanged.connect(lambda _i: self._stack_height())
+        self._stack_height()
         right.addRow("Output folder", orow)
         right.addRow("", self.gpu_label)
         right.addRow("", start)
@@ -434,6 +446,13 @@ class ConverterTab(QWidget):
         else:
             o.update(sub_source="sidecar")
         return o
+
+    def _stack_height(self) -> None:
+        """Only the options page on screen decides the height (Phase 141)."""
+        for i in range(self.stack.count()):
+            self.stack.widget(i).setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred if i == self.stack.currentIndex()
+                                               else QSizePolicy.Ignored)
+        self.stack.updateGeometry()
 
     def _op_changed(self):
         op = self.op.currentData()

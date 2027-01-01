@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-PAGES = ("downloads", "grabber", "finder", "video", "images", "recorder", "player", "library")
+PAGES = ("downloads", "grabber", "finder", "video", "images", "player", "library")
 
 
 def inventory(app_dir: str) -> dict[str, list[str]]:

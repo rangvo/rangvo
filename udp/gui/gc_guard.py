@@ -62,6 +62,14 @@ def install(app) -> bool:
     return True
 
 
+def settle() -> None:
+    """Phase 140: what the app keeps for good (its modules, the 1,800 video sites, its pages: 170,000 objects) is set aside:
+    every full collection looked through all of it, 50–100 ms on the GUI thread. Called in a quiet moment after the start."""
+    if threading.current_thread() is threading.main_thread():
+        gc.collect()
+        gc.freeze()
+
+
 def installed() -> bool:
     return _collector is not None
 

@@ -1,0 +1,26 @@
+{
+ "gfpgan-v1.4.onnx": {
+  "bytes": 320,
+  "sha256": "5034cee2f1a8d1d1eda74ad2856abcf2d3a36586be6e6b7a238dd8ee69f8878b"
+ },
+ "realesr-general-blend.npz": {
+  "bytes": 516,
+  "sha256": "6fb5ecc7cbd5c0850599693f4dc629f1f6cd39103739b639d32b56bcb5184ee4"
+ },
+ "realesr-general-x4v3.onnx": {
+  "bytes": 215,
+  "sha256": "1f54c5b7ed5d65be01d4385329443b121774394d3e628fd134c30c838c5ac27a"
+ },
+ "realesrgan-x4plus.onnx": {
+  "bytes": 199,
+  "sha256": "8ca7354a51f727bdcb8560d9412b0946d60bf9d84c6d8591a5302daea0f2e027"
+ },
+ "retinaface-mv2.onnx": {
+  "bytes": 268,
+  "sha256": "1d0d7e59045c827f181fc4034d078dfa3714ea5ec1aa5a2ca9f74207b9089cf5"
+ },
+ "scratch-detector.onnx": {
+  "bytes": 158,
+  "sha256": "e1632bd99805b88eede918d02d74ca45b575c50d8ac54d01d4102c1e2da6a8ae"
+ }
+}

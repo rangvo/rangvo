@@ -18,6 +18,8 @@ from collections import Counter
 
 import pymupdf as fitz
 
+from .pdf_edit import TEXT_ONLY
+
 BROWSERS = ("chrome", "edg/", "firefox", "mozilla", "safari", "skia", "cairo", "qt ")
 DATE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4},?\s+\d{1,2}:\d{2}(\s*[AP]M)?$", re.I)
 COUNTER = re.compile(r"^\d{1,4}\s*/\s*\d{1,4}$")
@@ -33,7 +35,7 @@ def is_web_print(doc: fitz.Document) -> bool:
 
 def _lines(page: fitz.Page) -> list[tuple[fitz.Rect, str]]:
     out = []
-    for b in page.get_text("dict").get("blocks", []):
+    for b in page.get_text("dict", flags=TEXT_ONLY).get("blocks", []):
         for ln in b.get("lines", []):
             t = "".join(sp["text"] for sp in ln["spans"]).strip()
             if t:
@@ -129,8 +131,5 @@ def clean_steps(doc: fitz.Document):
                 told["boxes"] += 1
         if hide:
             pdf_stream.change(page, content, hide=hide)
-    pe_cache = getattr(doc, "_udp_rules", None)
-    if isinstance(pe_cache, dict):
-        pe_cache.clear()
     told["page"] = doc.page_count
     yield dict(told)

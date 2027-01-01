@@ -53,18 +53,57 @@ class Stopped(Exception):
 
 
 # ------------------------------------------------------------------ sound
-def read_sound(path: str, fsrc: float, fspan: float):
-    """The file's sound from fsrc for fspan seconds as 16 kHz mono float32 (numpy)."""
+def _sound_blocks(path: str, fsrc: float, fspan: float, stop=None, progress=None):
+    """The file's sound from fsrc for fspan seconds as 16 kHz mono float32, ten seconds at a time – so a film's sound can be
+    stopped in the middle and says how far it is (30 Dec 2026: Stop did nothing until a whole film was read)."""
+    import tempfile
+
     import numpy as np
     exe = ffmpeg_exe()
     if not exe:
         raise SmartError("FFmpeg not found – run setup.bat again")
-    r = subprocess.run([exe, "-hide_banner", "-v", "error", "-ss", f"{max(0.0, fsrc):.6f}", "-t", f"{fspan:.6f}",
-                        "-i", path, "-vn", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"],
-                       capture_output=True, creationflags=NO_WINDOW, timeout=3600)
-    if r.returncode != 0:
-        raise SmartError((r.stderr or b"").decode("utf-8", "replace").strip()[-300:] or "the sound couldn't be read")
-    return np.frombuffer(r.stdout, np.float32).copy()
+    err = tempfile.TemporaryFile()
+    proc = subprocess.Popen([exe, "-hide_banner", "-v", "error", "-nostdin", "-ss", f"{max(0.0, fsrc):.6f}", "-t",
+                             f"{fspan:.6f}", "-i", path, "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(RATE), "-f", "f32le", "-"],
+                            stdout=subprocess.PIPE, stderr=err, creationflags=NO_WINDOW)
+    size, got, whole = RATE * 4 * 10, 0, max(1.0, fspan * RATE * 4)
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                raise Stopped()
+            data = proc.stdout.read(size)
+            if not data:
+                break
+            got += len(data)
+            if progress:
+                progress(min(1.0, got / whole))
+            yield np.frombuffer(data[: len(data) // 4 * 4], np.float32)
+        if proc.wait() != 0:
+            err.seek(0)
+            raise SmartError(err.read().decode("utf-8", "replace").strip()[-300:] or "the sound couldn't be read")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        err.close()
+
+
+def read_sound(path: str, fsrc: float, fspan: float, stop=None, progress=None):
+    """The file's sound from fsrc for fspan seconds as 16 kHz mono float32 (numpy)."""
+    import numpy as np
+    blocks = list(_sound_blocks(path, fsrc, fspan, stop, progress))
+    return np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
+
+
+def quiet_in(path: str, fsrc: float, fspan: float, min_len: float = 0.5, pad: float = 0.15, stop=None, progress=None):
+    """quiet_ranges() of a file's sound, only its levels kept: a two-hour film needs a few MB, not its whole sound (1 GB)."""
+    import numpy as np
+    lv, n = [], 0
+    for x in _sound_blocks(path, fsrc, fspan, stop, progress):
+        lv.append(levels(x))
+        n += len(x)
+    return _quiet(np.concatenate(lv) if lv else np.zeros(0, np.float32), n / RATE, None, min_len, pad, 0.02)
 
 
 def levels(audio, step: float = 0.02):
@@ -118,9 +157,11 @@ def _shrink(ranges, total: float, min_len: float, pad: float):
 def quiet_ranges(audio, threshold_db: float | None = None, min_len: float = 0.5, pad: float = 0.15,
                  step: float = 0.02):
     """Stretches quieter than the threshold (None = found by itself), as (start, end) seconds from the start."""
-    lv = levels(audio, step)
+    return _quiet(levels(audio, step), len(audio) / RATE, threshold_db, min_len, pad, step)
+
+
+def _quiet(lv, total: float, threshold_db, min_len: float, pad: float, step: float):
     thr = auto_threshold(lv) if threshold_db is None else float(threshold_db)
-    total = len(audio) / RATE
     return _shrink(_runs(lv < thr, step), total, min_len, pad), thr
 
 
@@ -368,12 +409,24 @@ def srt(cue_list: list[tuple[float, float, str]]) -> str:
 # ------------------------------------------------------------------ the picture
 def _frames(path: str, fsrc: float, fspan: float, width: int, fmt: str, every: float = 0.0, stop=None,
             progress=None):
-    """(file time, numpy picture) for the frames from fsrc to fsrc + fspan – all of them, or one every `every` s."""
-    import av
-    c = av.open(path)
+    """(file time, numpy picture) for the frames from fsrc to fsrc + fspan – all of them, or one every `every` s.
+    Phase 137: decoded in a helper process (udp/vhelper.py) – a file that crashes the decoder doesn't end Rangvo."""
+    from . import vhelper
+    if vhelper.enabled():
+        yield from vhelper.stream("frames", {"path": path, "fsrc": fsrc, "fspan": fspan, "width": width, "fmt": fmt,
+                                             "every": every, "tell": progress is not None}, stop, progress)
+        return
+    from . import vcomp
+    from .vcache import open_shared
+    safe = path in vcomp.SAFE
+    if vcomp.TRACE:
+        vcomp.TRACE(path)
+    c, fh = open_shared(path, safe)
     try:
         s = c.streams.video[0]
-        s.thread_type = "AUTO"
+        s.thread_type = "NONE" if safe else "AUTO"
+        if safe:
+            s.codec_context.thread_count = 1
         tb = float(s.time_base)
         t0 = float(s.start_time * s.time_base) if s.start_time is not None else 0.0
         h = max(2, int(round(width * s.codec_context.height / max(1, s.codec_context.width) / 2)) * 2)
@@ -396,6 +449,34 @@ def _frames(path: str, fsrc: float, fspan: float, width: int, fmt: str, every: f
             yield t, f.reformat(width=width, height=h, format=fmt, threads=1).to_ndarray()
     finally:
         c.close()
+        if fh is not None:
+            fh.close()
+        if vcomp.TRACE:
+            vcomp.TRACE("")
+
+
+def video_info(path: str) -> dict:
+    """What the file says about its picture: {"fps", "duration", "width", "frames", "has_audio"} (Phase 137: read in the
+    helper process)."""
+    from . import vhelper
+    if vhelper.enabled():
+        return vhelper.run_job("info", {"path": path})
+    from . import vcomp
+    from .vcache import open_shared
+    if vcomp.TRACE:
+        vcomp.TRACE(path)
+    c, fh = open_shared(path, path in vcomp.SAFE)
+    try:
+        s = c.streams.video[0]
+        return {"fps": float(s.average_rate or s.guessed_rate or 30), "width": s.codec_context.width,
+                "duration": float(s.duration * s.time_base) if s.duration else float(c.duration or 0) / 1e6,
+                "frames": int(s.frames or 0), "has_audio": bool(c.streams.audio)}
+    finally:
+        c.close()
+        if fh is not None:
+            fh.close()
+        if vcomp.TRACE:
+            vcomp.TRACE("")
 
 
 def scene_cuts(path: str, fsrc: float, fspan: float, threshold: float = 27.0, min_scene: float = 0.6,

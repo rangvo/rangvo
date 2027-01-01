@@ -605,7 +605,8 @@ def edit_filtergraph(o: dict, probe: MediaProbe, has_image: bool) -> tuple[str, 
         color = (o.get("wm_color") or "white").lstrip("#")
         color = f"0x{color}" if re.fullmatch(r"[0-9a-fA-F]{6}", color) else color
         dt = [f"textfile={_ff_path(tpath)}", f"fontsize={size}", f"fontcolor={color}@{opacity:.2f}",
-              f"x={pos[0]}", f"y={pos[1]}", "borderw=2", f"bordercolor=black@{opacity * 0.6:.2f}"]
+              f"x={pos[0]}", f"y={pos[1]}", "borderw=2", f"bordercolor=black@{opacity * 0.6:.2f}",
+              "expansion=none"]         # Phase 132: the text as typed – "50% off" is no FFmpeg code (it failed the job)
         if font:
             dt.insert(0, f"fontfile={_ff_path(font)}")
         f.append("drawtext=" + ":".join(dt))
@@ -806,6 +807,18 @@ def _run_other(job: ConvertJob, settings: Settings, stop_event: threading.Event,
     return output
 
 
+# what FFmpeg 8 writes after any failure – true, but never the cause
+_AFTERMATH = re.compile(r"^frame=|^size=|^Conversion failed|Task finished with error|Terminating thread|"
+                        r"Nothing was written into output|Qavg:|^\s*$")
+
+
+def ffmpeg_reason(err_lines: list[str]) -> str:
+    """The lines that say why FFmpeg failed. Phase 132: its last six lines can all be aftermath ("Conversion
+    failed!"), with the cause just above them."""
+    told = [ln for ln in err_lines if not _AFTERMATH.search(ln)]
+    return "".join((told or err_lines)[-6:]).strip()
+
+
 def _run_ffmpeg(cmd: list[str], total: float, stop_event: threading.Event,
                 progress: Callable[[float], None]) -> None:
     log.debug("ffmpeg: %s", " ".join(cmd[1:]))          # (debug only: paths can be private – Phase 26)
@@ -838,7 +851,7 @@ def _run_ffmpeg(cmd: list[str], total: float, stop_event: threading.Event,
         if stop_event.is_set():
             raise JobCanceled()
         if proc.returncode != 0:
-            msg = "".join(err_lines[-6:]).strip() or f"exit code {proc.returncode}"
+            msg = ffmpeg_reason(err_lines) or f"exit code {proc.returncode}"
             raise RuntimeError(f"FFmpeg failed: {msg[-500:]}")
     finally:
         if proc.poll() is None:

@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 DEFAULTS = {"exposure": 0.0, "temperature": 0.0, "tint": 0.0, "contrast": 0.0, "saturation": 1.0,
             "highlights": 0.0, "shadows": 0.0, "vibrance": 0.0,
             "lift": [0.0, 0.0, 0.0, 0.0], "gamma": [0.0, 0.0, 0.0, 0.0], "gain": [0.0, 0.0, 0.0, 0.0],
-            "curves": {}, "look": "", "lut": "", "lut_mix": 1.0}
+            "curves": {}, "ones": [], "look": "", "lut": "", "lut_mix": 1.0}
 RANGES = {"exposure": (-4.0, 4.0), "temperature": (-1.0, 1.0), "tint": (-1.0, 1.0), "contrast": (-1.0, 1.0),
           "saturation": (0.0, 3.0), "lut_mix": (0.0, 1.0), "highlights": (-1.0, 1.0), "shadows": (-1.0, 1.0),
           "vibrance": (-1.0, 1.0)}
@@ -51,8 +51,17 @@ def look(grade: dict | None) -> dict:
 
 
 def is_neutral(grade: dict | None) -> bool:
+    if grade and "steps" in grade:
+        return all(is_neutral(g) for g in grade["steps"])
     g = look(grade)
     return g == look({})
+
+
+def chain(*grades) -> dict:
+    """Grades one after the other (the clip's, its group's, the whole film's – 30 Dec 2026) as one: baked together into
+    the one colour table, so a frame costs the same however many there are. One alone stays what it is."""
+    used = [g for g in grades if g]
+    return used[0] if len(used) == 1 else {"steps": used} if used else {}
 
 
 def _np():
@@ -323,27 +332,65 @@ def _cube_sample(cube, r, g, b):
 
 def table(grade: dict, keep: bool = True):
     """The grade baked into one colour table: index (r>>1)·128² + (g>>1)·128 + (b>>1) → 0xRRGGBB. None when the
-    grade changes nothing. keep=False: not kept among the recent tables (previews made in another thread)."""
+    grade changes nothing. keep=False: not kept among the recent tables (previews made in another thread).
+    A grade marked "draft" (a slider that is moving) is baked in 64 steps a channel – an eighth of the work."""
     np = _np()
-    g = look(grade)
-    if g["lut"] and _cube(g["lut"]) is None:            # (a LUT that can't be read: as if there were none)
-        g["lut"] = ""
-    if is_neutral(g):
+    steps, grid = [], GRID
+    for g in (grade or {}).get("steps") or [grade]:
+        if g and g.get("draft"):
+            grid = GRID // 2
+        g = look(g)
+        if g["lut"] and _cube(g["lut"]) is None:        # (a LUT that can't be read: as if there were none)
+            g["lut"] = ""
+        if not is_neutral(g):
+            steps.append(g)
+    if not steps:
         return None
-    key = json.dumps(g, sort_keys=True)
+    key = f"{grid} {json.dumps(steps, sort_keys=True)}"
     t = _tables.get(key)
     if t is not None:
         if keep:
             _tables.move_to_end(key)
         return t
-    levels = np.clip(np.arange(GRID) * 2 + 1, 0, 255)            # (each step stands for two of 255)
-    tabs = channel_tables(g)
-    rr = tabs[0][levels].astype(np.float32) / 255.0
-    gg = tabs[1][levels].astype(np.float32) / 255.0
-    bb = tabs[2][levels].astype(np.float32) / 255.0
-    r = np.repeat(rr, GRID * GRID)
-    gr = np.tile(np.repeat(gg, GRID), GRID)
-    b = np.tile(bb, GRID * GRID)
+    r, gr, b = _through(steps, grid=grid)
+    pack = (np.clip(np.round(r * 255), 0, 255).astype(np.uint32) << 16) | \
+        (np.clip(np.round(gr * 255), 0, 255).astype(np.uint32) << 8) | \
+        np.clip(np.round(b * 255), 0, 255).astype(np.uint32)
+    if grid != GRID:
+        pack = pack.reshape(grid, grid, grid).repeat(2, 0).repeat(2, 1).repeat(2, 2).ravel()
+    if keep:
+        _tables[key] = pack
+        while len(_tables) > 6:
+            _tables.popitem(last=False)
+    return pack
+
+
+def _through(steps, until: int | None = None, grid: int = GRID):
+    """Every colour of the table through these grades; until: stopped inside that one, where its single colours are
+    picked (before its look)."""
+    np = _np()
+    n = 256 // grid
+    levels = np.clip(np.arange(grid) * n + n // 2, 0, 255)        # (each step stands for two of 255)
+    rgb = None
+    for k, g in enumerate(steps):
+        tabs = channel_tables(g)
+        if rgb is None:
+            rr, gg, bb = (tabs[ch][levels].astype(np.float32) / 255.0 for ch in range(3))
+            rgb = (np.repeat(rr, grid * grid), np.tile(np.repeat(gg, grid), grid), np.tile(bb, grid * grid))
+        else:
+            at = np.arange(256) / 255.0
+            rgb = tuple(np.interp(np.clip(c, 0, 1), at, tabs[ch] / 255.0).astype(np.float32) for ch, c in enumerate(rgb))
+        rgb = _colour_part(g, *rgb)
+        if k == until:
+            break
+        for one in g["ones"] or []:
+            rgb = _one(one, *rgb)
+        rgb = _look_part(g, *rgb)
+    return rgb
+
+
+def _colour_part(g: dict, r, gr, b):
+    np = _np()
     sat = float(g["saturation"])
     if abs(sat - 1.0) > 1e-3:
         y = _luma(r, gr, b)
@@ -356,6 +403,11 @@ def table(grade: dict, keep: bool = True):
         k = 1.0 + vib * (1.0 - np.clip(cs, 0, 1)) ** 2 * (1.0 - 0.6 * skin(r, gr, b)) * (1.0 if vib > 0 else 0.8)
         y = _luma(r, gr, b)
         r, gr, b = (y + (c - y) * k for c in (r, gr, b))
+    return r, gr, b
+
+
+def _look_part(g: dict, r, gr, b):
+    np = _np()
     mix = max(0.0, min(1.0, float(g["lut_mix"])))
     if mix > 1e-3 and (g["lut"] or g["look"]):
         cube = _cube(g["lut"]) if g["lut"] else None
@@ -372,14 +424,130 @@ def table(grade: dict, keep: bool = True):
         else:
             lr, lg, lb = r, gr, b
         r, gr, b = (c * (1 - mix) + lc * mix for c, lc in ((r, lr), (gr, lg), (b, lb)))
-    pack = (np.clip(np.round(r * 255), 0, 255).astype(np.uint32) << 16) | \
-        (np.clip(np.round(gr * 255), 0, 255).astype(np.uint32) << 8) | \
-        np.clip(np.round(b * 255), 0, 255).astype(np.uint32)
-    if keep:
-        _tables[key] = pack
-        while len(_tables) > 6:
-            _tables.popitem(last=False)
-    return pack
+    return r, gr, b
+
+
+# ------------------------------------------------------------------ one colour of the picture (30 Dec 2026)
+ONE = {"at": 0.0, "sat": 0.3, "wide": 0.25, "colour": 0.0, "stronger": 0.0, "brighter": 0.0, "rgb": [0.5, 0.5, 0.5]}
+#      at: its hue in degrees · sat: how strong it was where it was picked · wide 0–1: how far to its neighbours ·
+#      colour −1 … 1: turned by up to 60° · stronger, brighter −1 … 1 · rgb: how it looked (the button's colour)
+
+
+def _hue(r, g, b):
+    np = _np()
+    mx, mn = np.maximum(np.maximum(r, g), b), np.minimum(np.minimum(r, g), b)
+    d = np.maximum(mx - mn, 1e-6)
+    h = np.where(mx == r, ((g - b) / d) % 6, np.where(mx == g, (b - r) / d + 2, (r - g) / d + 4)) * 60
+    return h % 360, (mx - mn) / np.maximum(mx, 1e-4)
+
+
+def one_weight(one: dict, r, g, b):
+    """How much each colour belongs to the picked one (0–1, soft at its edges). Greys never; skin only when skin was
+    picked – a pale sky or a red shirt can be changed without the faces."""
+    np = _np()
+    o = {**ONE, **one}
+    h, s = _hue(r, g, b)
+    d = np.abs((h - float(o["at"]) + 180) % 360 - 180)
+    wide = 8 + 52 * float(o["wide"])                        # (the full part; as much again to fade out)
+    w = np.clip(2.0 - d / wide, 0, 1)
+    floor = min(0.10, 0.45 * float(o["sat"]))
+    w = w * np.clip((s - floor * 0.4) / max(floor, 1e-3), 0, 1)
+    w = w * w * (3 - 2 * w)
+    if float(skin(*(np.array([c], np.float32) for c in o["rgb"]))[0]) < 0.35:
+        w = w * (1 - 0.9 * np.clip(skin(r, g, b) * 1.6, 0, 1))
+    return w
+
+
+def _one(one: dict, r, g, b):
+    np = _np()
+    o = {**ONE, **one}
+    if o.get("show"):                                        # (only while you look: the rest grey)
+        w = one_weight(o, r, g, b)
+        y = _luma(r, g, b) * 0.55
+        return tuple(y + (c - y) * w for c in (r, g, b))
+    turn, more, light = (max(-1.0, min(1.0, float(o[k]))) for k in ("colour", "stronger", "brighter"))
+    if max(abs(turn), abs(more), abs(light)) < 1e-4:
+        return r, g, b
+    r, g, b = (np.clip(c, 0, 1) for c in (r, g, b))
+    w = one_weight(o, r, g, b)
+    y = _luma(r, g, b)
+    k = 1 + (more * 1.6 if more > 0 else more) * w
+    out = [c - y for c in (r, g, b)]
+    if abs(turn) > 1e-4:                                    # (round the grey line, brightness kept)
+        a = np.radians(-60.0 * turn) * w
+        cos, sin = np.cos(a), np.sin(a) / math.sqrt(3)
+        m = sum(out) / 3
+        cr, cg, cb = (c - m for c in out)
+        out = [c * cos + x * sin for c, x in ((cr, cg - cb), (cg, cb - cr), (cb, cr - cg))]
+        ly = _luma(*out)
+        out = [c - ly for c in out]
+    y2 = np.clip(y * (1 + light * 0.6 * w), 0, 1)
+    # (no channel past black or white: the colour is held back there, never clipped into another hue)
+    hi, lo = np.maximum(np.maximum(*out[:2]), out[2]) * k, np.minimum(np.minimum(*out[:2]), out[2]) * k
+    fit = np.minimum(1, np.minimum((1 - y2) / np.maximum(hi, 1e-6), y2 / np.maximum(-lo, 1e-6)))
+    return tuple(y2 + c * k * fit for c in out)
+
+
+def pick(grades: list, which: int, shown) -> dict | None:
+    """The colour you clicked in the finished picture (r, g, b 0–1), as grade `which` of these meets it before its look:
+    the table is read backwards. None for a grey."""
+    np = _np()
+    steps = [look(g) for g in grades]
+    end = np.stack(_through(steps), 1)
+    d = ((end - np.asarray(shown, np.float32)) ** 2).sum(1)
+    near = np.argpartition(d, 24)[:24]
+    rgb = np.stack([c[near] for c in _through(steps, until=which)], 1).mean(0)
+    h, s = _hue(*(np.array([c]) for c in rgb))
+    if s[0] < 0.045:
+        return None
+    wide = 0.25 + 0.25 * min(1.0, max(0.0, (0.25 - float(s[0])) / 0.2))       # (a pale colour's hue wavers: a wider reach)
+    return {**ONE, "at": round(float(h[0]), 1), "sat": round(float(s[0]), 3), "wide": round(wide, 2), "rgb": [round(float(c), 3) for c in shown]}
+
+
+# ------------------------------------------------------------------ automatic (30 Dec 2026)
+def auto_grade(px) -> dict:
+    """The sliders that put a clip right: what the natural correction makes of its pixels (N×3, 0–1: white balance off
+    white and grey things, light, a little colour for dull pictures – vnatural), written as ordinary slider values, so
+    you see what was done and can change it. {} when the clip is right as it is."""
+    from . import vnatural
+    np = _np()
+    px = np.asarray(px, np.float64).reshape(-1, 3)
+    if len(px) < 200:
+        return {}
+    px = px[:: max(1, len(px) // 200_000)]
+    plan = vnatural.measure([px])
+    some = px[:: max(1, len(px) // 4000)]
+    want = some + 0.85 * (np.clip(vnatural.correct(some, plan), 0, 1) - some)      # (a good clip is left near what it is)
+    keys = ("exposure", "contrast", "highlights", "shadows", "temperature", "tint", "vibrance")
+    size = np.array([0.5, 0.3, 0.6, 0.6, 0.4, 0.4, 0.8])                     # (a usual step of each)
+    low = np.array([-1.5, -0.4, -1, -1, -0.6, -0.6, 0.0])
+    top = np.array([1.5, 0.6, 1, 1, 0.6, 0.6, 0.6])
+    if plan["wb_confidence"] <= 0:                                           # (nothing white in it: its colours are its own)
+        low[4:6] = top[4:6] = 0.0
+    q = [np.clip(np.round(some[:, c] * 255), 0, 255).astype(int) for c in range(3)]
+    at = np.arange(256)
+
+    def result(v):
+        g = look(dict(zip(keys, v)))
+        tabs = [np.interp(q[c], at, _smooth(channel_tables(g)[c])) for c in range(3)]
+        return np.stack(_colour_part(g, *tabs), 1).ravel()
+    v = np.zeros(len(keys))
+    for _round in range(6):                                                   # (least squares, held near zero)
+        now = result(v)
+        J = np.stack([(result(v + size * 0.2 * (np.arange(len(v)) == i)) - now) / 0.2 for i in range(len(v))], 1)
+        A = J.T @ J / len(now) + np.eye(len(v)) * 2e-5
+        step = np.linalg.solve(A, J.T @ (want.ravel() - now) / len(now) - 2e-5 * v / size)
+        v = np.clip(v + step * size, low, top)
+    if np.abs(result(v) - some.ravel()).mean() < 0.006:                       # (nothing you would see)
+        return {}
+    return {k: round(float(x), 2) for k, x in zip(keys, v) if abs(x) >= 0.02}
+
+
+def _smooth(tab):
+    """A 256-step table without its rounding (for measuring how it bends)."""
+    np = _np()
+    t = tab.astype(np.float64) / 255.0
+    return np.convolve(np.pad(t, 2, mode="edge"), np.ones(5) / 5, "valid")
 
 
 def lut_ok(path: str) -> str:

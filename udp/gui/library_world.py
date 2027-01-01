@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import time
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QTextBrowser,
@@ -90,7 +90,8 @@ class PopularCard(QFrame):
         lay.addLayout(head)
         lay.addLayout(chips_row)
         self.status = QLabel(self.ABOUT, objectName="hint", wordWrap=True)
-        self.status.setFixedHeight(2 * self.status.fontMetrics().lineSpacing())   # (Phase 102: no jump)
+        self.status.ensurePolished()
+        self.status.setFixedHeight(2 * self.status.fontMetrics().lineSpacing() + 6)   # (Phase 102: no jump)
         self.status.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         lay.addWidget(self.status)
         self.row = QListWidget(objectName="shelfRow")
@@ -245,6 +246,7 @@ class WorldDetails(QWidget):
     read = Signal(str)                       # your copy's book id
     find_free = Signal(str)                  # search words for Find Files
     wished = Signal()
+    on_shelf = Signal()                      # 30 Dec 2026: a free copy arrived
 
     def __init__(self, lib, settings, parent=None):
         super().__init__(parent)
@@ -308,6 +310,13 @@ class WorldDetails(QWidget):
         self.body.above = [self.access_l]
         upper.addLayout(tb, 1)
         b.addLayout(upper)
+        from .free_copy import FreeCopy                    # 30 Dec 2026: the copies come here – no other page opens
+        self.free = FreeCopy(lib, settings)
+        self.free.more.connect(self.find_free.emit)
+        self.free.arrived.connect(self._arrived)
+        self.free.offers.connect(lambda on: self.main_b.setVisible(not on))
+        b.addSpacing(18)
+        b.addWidget(self.free)
         b.addSpacing(26)
         cols = QHBoxLayout()
         cols.setSpacing(40)
@@ -339,6 +348,8 @@ class WorldDetails(QWidget):
     def show_book(self, book: bw.WorldBook):
         self.book, self.det = book, None
         self.mine = bw.owned(self.lib, book)
+        self.main_b.show()
+        self.free.show_book(book)
         self.cover.setPixmap(placeholder_cover(book.title, book.author, 230, 340))
         self.kicker.setText(book.source.upper() if book.source else
                             ("POPULAR ON OPEN LIBRARY · " + bw.PERIODS.get(book.period, "").upper()).rstrip(" ·")
@@ -351,7 +362,7 @@ class WorldDetails(QWidget):
             self.main_b.setToolTip("This book is already in your Library")
         else:
             self.main_b.setText("Find a free copy")
-            self.main_b.setToolTip("Find more books")
+            self.main_b.setToolTip("Free, legal copies – shown here")
         self.ol_b.setText("Read free on Project Gutenberg" if book.gutenberg else
                           {"public": "Read free on Open Library", "borrowable": "Borrow free on Open Library"}
                           .get(book.access, "See on Open Library"))
@@ -422,8 +433,23 @@ class WorldDetails(QWidget):
             return
         if self.mine:
             self.read.emit(self.mine.id)
-        else:
+        elif self.free.m is None:                          # (no download manager: the page on its own)
             self.find_free.emit(bw.free_copy_query(self.book))
+        else:
+            self.main_b.hide()
+            self.free.look()
+
+    def _arrived(self, book, _path: str) -> None:
+        """The copy asked for here is on the shelf: the book's own button reads it."""
+        self.on_shelf.emit()
+        if self.book is None or self.book.key != book.key:
+            return
+        self.mine = bw.owned(self.lib, book)
+        if self.mine:
+            self.main_b.show()
+            self.main_b.setText("Read now  ↗")
+            self.main_b.setToolTip("Open the book in the Reader")
+        self._facts()
 
     def _wish_icon(self):
         on = bool(self.book and self.lib.is_wished(self.book.key))
@@ -446,6 +472,8 @@ class WorldDetails(QWidget):
 # ------------------------------------------------------------------ the reading view (news, Wikipedia)
 class ReadingView(QDialog):
     """A clean, readable page for one news article or Wikipedia article – always with its source and a link."""
+    outside = Signal()               # 30 Dec 2026: this page can't be shown here – it is opened in the browser instead
+    AGAIN_MS = 6000                  # how often a website that doesn't answer is asked again while the window is open
 
     def __init__(self, title: str, source: str, url: str, parent=None):
         super().__init__(parent)
@@ -491,12 +519,27 @@ class ReadingView(QDialog):
                 body += f"<p><i>{esc(art.held_back)}</i></p>"
             self.body.setHtml(body)
 
-        def fail(msg):
-            if alive(self):
-                self.body.setHtml(f"<p>{esc(item.summary)}</p><p><i>The full article couldn't be shown here "
-                                  f"({esc(msg[:200])}). Use <b>Open original</b> to read it on "
-                                  f"{esc(item.source)}'s website.</i></p>")
-        run_in_thread(lambda: bw.news_article(item.link, settings), done, fail)
+        def read():
+            from .. import article
+            try:
+                return bw.news_article(item.link, settings)
+            except article.ArticleError as e:
+                return "waiting" if getattr(e, "no_answer", False) else "outside"
+
+        def got(r):
+            if not alive(self):
+                return
+            if r == "outside":                       # 30 Dec 2026: nothing to read here (a video, a login): the website shows it
+                self.outside.emit()
+                self.accept()
+            elif r == "waiting":
+                self.body.setHtml((f"<p>{esc(item.summary)}</p>" if item.summary else "") +
+                                  f"<p><i>{esc(item.source)} doesn't answer right now. The article comes here by itself as soon as "
+                                  "it does.</i></p>")
+                QTimer.singleShot(self.AGAIN_MS, lambda: alive(self) and self.isVisible() and run_in_thread(read, got, lambda _m: None))
+            else:
+                done(r)
+        run_in_thread(read, got, lambda _m: got("outside"))
 
     def show_wiki(self, story: bw.Story, settings):
         self.meta.setText(f"About “{esc(story.book_title)}”")
@@ -525,8 +568,10 @@ class ReadingView(QDialog):
 class _Row(QFrame):
     clicked = Signal()
 
-    def __init__(self, title: str, meta: str, text: str):
+    def __init__(self, title: str, meta: str, text: str, outside: bool = False):
         super().__init__(objectName="worldRow")
+        if outside:                                          # (said before the click: it opens in the browser)
+            meta = f"{meta} · opens in your browser ↗" if meta else "Opens in your browser ↗"
         self.setCursor(Qt.PointingHandCursor)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
@@ -555,6 +600,7 @@ class BookWorldCard(QFrame):
         self.items: list[bw.NewsItem] = []
         self.stories: list[bw.Story] = []
         self.state = {"news": "", "stories": ""}      # "" not loaded · "loading" · "done"
+        self.shown_outside: set[str] = set()          # 30 Dec 2026: links whose page has no text for the reading view
         self.more = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)
@@ -670,7 +716,8 @@ class BookWorldCard(QFrame):
                                 + (f" ({len(probs)} source(s) didn't answer.)" if probs else "")
                                 if self.items else "No news could be fetched right now – try again later.")
             for it in self.items[:n]:
-                row = _Row(it.title, " · ".join(x for x in (it.source, ago(it.published)) if x), it.summary)
+                row = _Row(it.title, " · ".join(x for x in (it.source, ago(it.published)) if x), it.summary,
+                           it.link in self.shown_outside)
                 row.clicked.connect(lambda i=it: self.open_news(i))
                 self.list.addWidget(row)
             self.more_b.setVisible(len(self.items) > 5)
@@ -678,7 +725,7 @@ class BookWorldCard(QFrame):
             gnews = getattr(self, "gnews", []) or []
             self.credit.setText("From Wikipedia" + (" · Google News" if gnews else ""))
             failed, asked = bw.LAST_STORY_FAILURES
-            self.status.setText("The story behind the books you're reading – click to read the whole article."
+            self.status.setText("The story behind the books you're reading."
                                 if self.stories or gnews else
                                 (bw.LAST_STORY_WHY[0].replace("answered 403 (refused) – ", "")
                                  if "contact" in bw.LAST_STORY_WHY[0] else
@@ -695,14 +742,24 @@ class BookWorldCard(QFrame):
                 self.list.addWidget(row)
             for book_title, it in gnews[:max(0, n - len(self.stories[:n])) or (2 if gnews else 0)]:
                 row = _Row(it.title, " · ".join(x for x in (f"In the news: “{book_title}”", it.source,
-                                                            ago(it.published)) if x), it.summary)
+                                                            ago(it.published)) if x), it.summary, bw.opens_outside(it.link))
                 row.clicked.connect(lambda i=it: self.open_news(i))
                 self.list.addWidget(row)
             self.more_b.setVisible(len(self.stories) + len(gnews) > 5)
         self.more_b.setText("Show less" if self.more else "Show more")
 
     def open_news(self, item: bw.NewsItem):
+        if bw.opens_outside(item.link) or item.link in self.shown_outside:
+            QDesktopServices.openUrl(QUrl(item.link))
+            return
         dlg = ReadingView(item.title, item.source, item.link, self)
+
+        def outside():
+            QDesktopServices.openUrl(QUrl(item.link))
+            self.shown_outside.add(item.link)                # (its row says so from now on)
+            self.show_tab()
+            self.status.setText(f"“{short(item.title, 60)}” can only be read on its website – opened in your browser.")
+        dlg.outside.connect(outside)
         dlg.show_news(item, self.s)
         dlg.show()
 

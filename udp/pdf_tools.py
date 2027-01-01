@@ -53,6 +53,16 @@ def open_pdf(path: str, password: str = "", need: str | None = None) -> fitz.Doc
     The document remembers its protection so saving keeps it (see save())."""
     name = os.path.basename(path)
     ext = os.path.splitext(path)[1].lower().lstrip(".") or "pdf"
+    made = _kept_pdf(path) if ext != "pdf" else None
+    if made is None and "." + ext in MADE_FIRST and os.path.isfile(path):      # (30 Dec 2026: MuPDF can't read these)
+        try:
+            made = _keep_pdf(path, _made_first(path))
+        except Exception as e:  # noqa: BLE001
+            raise PdfError(f"Can't open {name} – it is damaged or isn't really a {ext.upper()} file ({e})") from None
+    if made is not None:
+        doc = fitz.open("pdf", made)
+        doc._udp_protection = None
+        return doc
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -85,11 +95,135 @@ def open_pdf(path: str, password: str = "", need: str | None = None) -> fitz.Doc
                 doc.close()
                 raise PdfError(RESTRICTED.format(name=name, what=what))
     if not doc.is_pdf:
-        pdf = fitz.open("pdf", doc.convert_to_pdf())
+        pdf = fitz.open("pdf", _kept_pdf(path) or _keep_pdf(path, doc.convert_to_pdf()))
         doc.close()
         doc = pdf
     doc._udp_protection = prot
     return doc
+
+
+# ---- Phase 140 (freezes.log: 1.4 and 1.9 s "in open_pdf"; measured: a 300-dpi PNG took 2 s, and twice, for the check of the
+# password and for the editor): a file that isn't a PDF is made one once, and away from the window (`prepare`).
+_kept: tuple | None = None                      # (the file as it was, its PDF) – the last one opened
+
+
+def _stamp(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+        return os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _kept_pdf(path: str) -> bytes | None:
+    kept = _kept
+    return kept[1] if kept is not None and kept[0] == _stamp(path) else None
+
+
+def _keep_pdf(path: str, data: bytes) -> bytes:
+    global _kept
+    _kept = (_stamp(path), data)
+    return data
+
+
+def needs_preparing(path: str) -> bool:
+    """A file that isn't a PDF and would take a while to become one (a JPEG goes into a PDF as it is: at once)."""
+    return os.path.splitext(path)[1].lower() not in (".pdf", ".jpg", ".jpeg", ".txt") and _kept_pdf(path) is None
+
+
+def prepare(path: str) -> None:
+    """Make the PDF of such a file ready for open_pdf() – to be called in a thread; the window goes on answering."""
+    data = picture_pdf(path)
+    if data is None:
+        import tempfile
+
+        from . import pdf_jobs
+        with tempfile.TemporaryDirectory(prefix="udp_open_") as tmp:
+            out = os.path.join(tmp, "a.pdf")
+            pdf_jobs.run("as_pdf", path=path, out=out)
+            with open(out, "rb") as f:
+                data = f.read()
+    _keep_pdf(path, data)
+
+
+# pictures of phones and browsers that go through Pillow (a .webp opened on its own was refused, and .heic)
+MADE_FIRST = {".webp", ".heic", ".heif", ".avif", ".jfif", ".jpe"}
+
+
+def _made_first(path: str) -> bytes:
+    doc = to_pdf(path)
+    try:
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def as_pdf(path: str, out: str) -> str:
+    """(The helper process: MuPDF would hold the window's thread while it converts.)"""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if "." + ext in MADE_FIRST | OFFICE_EXTS | HTML_EXTS:
+        with open(out, "wb") as f:
+            f.write(_made_first(path))
+        return out
+    with open(path, "rb") as f:
+        doc = fitz.open(stream=f.read(), filetype=ext if ext in _STREAM_TYPES else "pdf")
+    with open(out, "wb") as f:
+        f.write(doc.convert_to_pdf())
+    doc.close()
+    return out
+
+
+def picture_pdf(path: str) -> bytes | None:
+    """A PNG, TIFF or BMP as a one-page PDF: the very pixels at MuPDF's own page size, several times quicker. None: not a
+    plain picture (see-through, several pages, 16 bits, turned by a tag …) – MuPDF makes that one."""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if ext not in ("png", "tif", "tiff", "bmp"):
+        return None
+    try:
+        from PIL import Image
+
+        from .scan_edit import PLAIN_MAX, deflate, pad_bytes
+        with open(path, "rb") as f:
+            data = f.read()
+        src = fitz.open(stream=data, filetype=ext)
+        pages, box = src.page_count, fitz.Rect(src[0].rect) if src.page_count == 1 else None
+        src.close()
+        if pages != 1:
+            return None
+        import io
+        with Image.open(io.BytesIO(data)) as im:
+            if im.mode not in ("1", "L", "P", "RGB") or "transparency" in im.info or im.getexif().get(274, 1) != 1:
+                return None
+            icc = im.info.get("icc_profile")
+            if im.mode == "P" and im.palette.mode != "RGB":
+                return None
+            pic = im.convert("RGB" if im.mode in ("P", "RGB") else "L")
+        gray = pic.mode == "L"
+        if icc and gray != (icc[16:20] == b"GRAY"):
+            return None
+        packed = pic.tobytes()                           # Phase 140b: left unpacked – each drawing unpacked it again, 0.2 s
+        plain = len(packed) <= PLAIN_MAX                 # (save() packs it; a picture of a giant scan is packed here)
+        packed = packed + pad_bytes() if plain else deflate(packed)
+        doc = fitz.open()
+        page = doc.new_page(width=box.width, height=box.height)
+        xref = page.insert_image(page.rect, pixmap=fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 1, 1), False),
+                                 keep_proportion=False)
+        space = "/DeviceGray" if gray else "/DeviceRGB"
+        if icc:                                          # (its own colour profile goes along)
+            n = doc.get_new_xref()
+            doc.update_object(n, f"<</N {1 if gray else 3}/Alternate {space}>>")
+            doc.update_stream(n, icc)
+            space = f"[/ICCBased {n} 0 R]"
+        doc.update_object(xref, f"<</Type/XObject/Subtype/Image/Width {pic.width}/Height {pic.height}/ColorSpace {space}"
+                                "/BitsPerComponent 8>>")
+        doc.update_stream(xref, packed, compress=False)
+        if not plain:
+            doc.xref_set_key(xref, "Filter", "/FlateDecode")
+        out = doc.tobytes()
+        doc.close()
+        return out
+    except Exception:  # noqa: BLE001 – (an odd file: the ordinary way, which also says what is wrong)
+        return None
 
 
 def _declared_permissions(doc: fitz.Document) -> int | None:
@@ -120,8 +254,80 @@ def inherit_protection(new: fitz.Document, *sources: fitz.Document) -> fitz.Docu
     return new
 
 
+MANY_OBJECTS = 1200               # above this MuPDF's own search for duplicates (garbage 3 / 4) takes too long
+_REF = re.compile(r"(\d+) 0 R")
+
+
+def merge_same_streams(doc: fitz.Document) -> int:
+    """Phase 128: the same picture, font or other stream stored many times is kept once – what save(garbage=4) does, but
+    by fingerprint. MuPDF compares every object with every other one: a 400-page, 66 MB PDF took 78 s to save (the
+    window stood still meanwhile); this takes well under a second. Streams are the same only when their bytes and
+    their whole description (sizes, colours, soft mask …) are. Returns how many copies were dropped – the
+    objects themselves go when the file is saved with garbage=2."""
+    import hashlib
+
+    from pymupdf import mupdf
+    pdf = fitz._as_pdf_document(doc)
+    n = doc.xref_length()
+    text = {x: doc.xref_object(x, compressed=True) for x in range(1, n)}
+    raw = {}
+    for x in range(1, n):
+        if doc.xref_is_stream(x) and not re.search(r"/Type\s*/(?:XRef|ObjStm|Metadata)\b", text[x]):
+            data = doc.xref_stream_raw(x)
+            if data and len(data) >= 256:                         # (tiny ones aren't worth it)
+                raw[x] = hashlib.blake2b(data, digest_size=16).digest()
+        elif re.match(r"\[\s*/|<<.*/Type\s*/(?:Font|FontDescriptor|ExtGState)\b", text[x], re.S):
+            raw[x] = b""                                          # (a colour space, a font: what streams point to)
+    same: dict[int, int] = {}                                     # a copy -> the one that is kept
+
+    def kept(x: int) -> int:
+        while x in same:
+            x = same[x]
+        return x
+    for _round in range(8):                                       # (then what points to them: mask → picture …)
+        first: dict[tuple, int] = {}
+        found = 0
+        for x, digest in raw.items():
+            if x in same:
+                continue
+            key = (digest, _REF.sub(lambda m: f"{kept(int(m[1]))} 0 R", text[x]))
+            if key in first:
+                same[x] = first[key]
+                found += 1
+            else:
+                first[key] = x
+        if not found:
+            break
+    if not same:
+        return 0
+
+    def point(obj) -> None:
+        """Every reference to a copy inside this object now names the one that is kept."""
+        if mupdf.pdf_is_dict(obj):
+            for i in range(mupdf.pdf_dict_len(obj)):
+                k, v = mupdf.pdf_dict_get_key(obj, i), mupdf.pdf_dict_get_val(obj, i)
+                if mupdf.pdf_is_indirect(v):
+                    if mupdf.pdf_to_num(v) in same:
+                        mupdf.pdf_dict_put(obj, k, mupdf.pdf_new_indirect(pdf, kept(mupdf.pdf_to_num(v)), 0))
+                else:
+                    point(v)
+        elif mupdf.pdf_is_array(obj):
+            for i in range(mupdf.pdf_array_len(obj)):
+                v = mupdf.pdf_array_get(obj, i)
+                if mupdf.pdf_is_indirect(v):
+                    if mupdf.pdf_to_num(v) in same:
+                        mupdf.pdf_array_put(obj, i, mupdf.pdf_new_indirect(pdf, kept(mupdf.pdf_to_num(v)), 0))
+                else:
+                    point(v)
+    for x, t in text.items():
+        if x not in same and any(int(r) in same for r in _REF.findall(t)):
+            point(mupdf.pdf_load_object(pdf, x))
+    return len(same)
+
+
 def save(doc: fitz.Document, path: str, **kw) -> str:
-    """Save; a document that was protected stays protected (same password and permissions)."""
+    """Save; a document that was protected stays protected (same password and permissions). (Phase 128: a PDF with many
+    objects has its duplicates found by fingerprint – merge_same_streams – not by MuPDF's slow search.)"""
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     opts = dict(garbage=3, deflate=True)
     prot = getattr(doc, "_udp_protection", None)
@@ -134,6 +340,13 @@ def save(doc: fitz.Document, path: str, **kw) -> str:
             opts.update(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=prot["user_pw"],
                         owner_pw=prot["owner_pw"] or secrets.token_urlsafe(24), permissions=prot["permissions"])
     opts.update(kw)
+    if opts["deflate"] and doc.is_pdf and not getattr(doc, "_udp_live", False):
+        from .scan_edit import pack_plain
+        pack_plain(doc)                                  # (Phase 140b)
+    if opts["garbage"] >= 3 and doc.is_pdf and doc.xref_length() > MANY_OBJECTS:
+        if opts["garbage"] == 4 and not (doc.metadata or {}).get("encryption"):
+            merge_same_streams(doc)
+        opts["garbage"] = 2
     doc.save(path, **opts)
     return path
 
@@ -229,7 +442,7 @@ def to_pdf(path: str, password: str = "", need: str | None = None) -> fitz.Docum
             from .pdf_convert import web_to_pdf
             tmp = tempfile.mkdtemp(prefix="udp_html_")
             return open_pdf(web_to_pdf(path, os.path.join(tmp, "page.pdf")))
-        if ext in (".webp", ".heic", ".heif", ".avif", ".tif", ".tiff"):
+        if ext in MADE_FIRST or ext in (".tif", ".tiff"):
             from .pdf_convert import images_to_pdf
             tmp = tempfile.mkdtemp(prefix="udp_img_")
             return open_pdf(images_to_pdf([path], os.path.join(tmp, "img.pdf")))
@@ -528,7 +741,39 @@ def find_marks(doc: fitz.Document, terms: list[str] | None = None, patterns: lis
         for t in sorted(wanted, key=len, reverse=True):
             for r in _term_hits(page, t, wanted[t]):
                 marks.append(Mark(pno, tuple(r), t))
+    marks.sort(key=lambda m: (m.page, round(m.rect[1]), m.rect[0]))          # (in reading order)
     return marks
+
+
+def find_everywhere(path: str, terms: list[str] | None = None, patterns: list[str] | None = None,
+                    match_case: bool = False, password: str = "", languages: list[str] | None = None,
+                    progress=None) -> dict:
+    """30 Dec 2026: `find_marks`, on scanned pages too: their words are read first (into a copy that is thrown away).
+    {marks, read: pages that are pictures and were read, unread: pages that are pictures and gave no words}"""
+    import tempfile
+
+    from . import ocr
+    doc = open_pdf(path, password)
+    blind = [p.number for p in doc if ocr.page_needs_ocr(p)]
+    marks = find_marks(doc, terms, patterns, match_case)
+    doc.close()
+    read, unread = [], list(blind)
+    if blind:
+        with tempfile.TemporaryDirectory(prefix="udp_read_") as folder:
+            tmp = os.path.join(folder, "read.pdf")
+            try:
+                ocr.ocr_pdf(path, tmp, languages, pages=",".join(str(n + 1) for n in blind), password=password, engine="auto",
+                            progress=progress)
+                d = fitz.open(tmp)
+                read = [n for n in blind if len(d[n].get_text().split()) >= 1]
+                unread = [n for n in blind if n not in read]
+                marks = [m for m in marks if m.page not in read] + \
+                    [m for m in find_marks(d, terms, patterns, match_case) if m.page in read]
+                d.close()
+            except (PdfError, OSError, RuntimeError):         # (no language file and no internet: said, not hidden)
+                read, unread = [], list(blind)
+    marks.sort(key=lambda m: m.page)
+    return {"marks": marks, "read": read, "unread": unread}
 
 
 def redact(path: str, out: str, marks: list[Mark], remove_hidden: bool = True, fill=(0, 0, 0),

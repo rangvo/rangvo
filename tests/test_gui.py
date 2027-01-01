@@ -8,7 +8,6 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from udp.converter import ConverterQueue  # noqa: E402
@@ -19,7 +18,7 @@ from udp.gui.bridge import Bridge, run_in_thread  # noqa: E402
 from udp.gui.main_window import MainWindow  # noqa: E402
 from udp.gui.settings_dialog import SettingsDialog  # noqa: E402
 from udp.manager import DownloadManager  # noqa: E402
-from udp.models import DownloadItem, Status  # noqa: E402
+from udp.models import DownloadItem  # noqa: E402
 
 from .conftest import Handler  # noqa: E402
 
@@ -152,32 +151,6 @@ def test_main_window_end_to_end(app, server, settings, tmp_path, sample_video):
     assert ip._batch.status == "completed" and ip._batch.outputs[0].endswith(".webp")
     shot(win, "4_images")
 
-    # screen recorder page (devices listed on Windows only)
-    win.show_page("recorder")
-    pump(app, 0.5)
-    shot(win, "5_recorder")
-    rp = win.page("recorder")
-    rp.out.setText(str(tmp_path / "rec"))
-    real_options = rp.options
-
-    def fake_options():
-        o = real_options()
-        o.test_source = ["-re", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30"]
-        return o
-    rp.options = fake_options
-    saved = []
-    rp.recording_done.connect(saved.append)
-    rp._toggle()                               # 3 s countdown, then records
-    end = time.time() + 10
-    while time.time() < end and not rp.bar:
-        pump(app, 0.1)
-    assert rp.bar is not None
-    pump(app, 2.0)
-    rp.stop()
-    end = time.time() + 30
-    while time.time() < end and not saved:
-        pump(app, 0.1)
-    assert saved and saved[0].endswith(".mp4") and os.path.getsize(saved[0]) > 1000
     win.showNormal()
 
     # player (mpv engine when libmpv is installed)
@@ -221,7 +194,12 @@ def test_main_window_end_to_end(app, server, settings, tmp_path, sample_video):
     make_epub(books / "novel.epub")
     lib = win.page("library")
     win.show_page("library")
-    assert lib.add_paths([str(books)]) == 2
+    got = []                                             # (Phase 143: a folder is added beside the window, the count comes at the end)
+    lib.add_paths([str(books)], got.append)
+    end = time.time() + 20
+    while time.time() < end and not got:
+        pump(app, 0.1)
+    assert got == [2]
     pump(app, 0.5)
     assert lib.views.currentWidget() is lib.home and lib.home.row.count() == 2   # Phase 46: opens on Home
     shot(win, "7_library_home")
@@ -242,7 +220,6 @@ def test_main_window_end_to_end(app, server, settings, tmp_path, sample_video):
     assert rv.page_spin.value() in (3, 4)
     shot(win, "8_reader")
     rv.go(0)
-    import pymupdf
     hit = rv.doc.doc[0].search_for("quick brown fox")[0]
     from udp import reader_core as rc
     assert rc.add_text_markup(rv.doc, 0, hit, "highlight") >= 3

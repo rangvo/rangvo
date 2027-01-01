@@ -69,6 +69,12 @@ class DownloadItem:
     note: str = ""                   # live detail shown in the Status column (peers, files, source)
     stream: bool = False             # "play while downloading": torrents fetch pieces in order
     preview_path: str = ""           # file inside a torrent to play while it downloads
+    # Phase 134
+    mirrors: list = field(default_factory=list)   # other addresses of the same file, tried in this order
+    streams: list = field(default_factory=list)   # what the browser's player loaded on that page (udp/streams.py)
+    stream_headers: dict = field(default_factory=dict)  # Referer / Origin the player sent – only for `url`'s own site
+    again: bool = False              # Phase 134: you said yes to downloading a video a second time
+    browser_stream: bool = False     # `url` is a short-lived stream from the browser (the page is in `page_url`)
     # engine state (for resume)
     final_url: str = ""
     resumable: bool = False
@@ -79,6 +85,15 @@ class DownloadItem:
     # media (yt-dlp)
     media_format: str = ""           # preset key
     media_title: str = ""
+    # Phase 142: what the Downloads list shows of a video, and the playlist it was added with
+    duration: float = 0.0             # seconds (0 = not known)
+    width: int = 0
+    height: int = 0
+    thumb_url: str = ""               # the website's own small picture
+    playlist_id: str = ""             # the same for all videos of one playlist, folder and quality
+    playlist_title: str = ""
+    playlist_url: str = ""
+    playlist_index: int = 0           # its place in the playlist, from 1
     # post-processing options
     auto_extract: bool | None = None  # None = follow settings
     archive_password: str = ""
@@ -107,6 +122,11 @@ class DownloadItem:
     session_cookies = ""
     session_user_agent = ""
     session_cookie_url = ""          # the address the browser was asked about
+    needs_person = False             # Phase 134: … because its page wants a person (a check, a countdown)
+    retry_at = 0.0                   # Phase 134: when it is tried again by itself (time.time(); 0 = not)
+    retries = 0
+    retry_forced = False
+    waiting_link = False             # Phase 134: the browser's next download of this file continues it (this run only)
 
     @property
     def request_cookies(self) -> str:

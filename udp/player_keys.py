@@ -24,12 +24,19 @@ ACTIONS: list[tuple[str, str, list[str]]] = [
     ("frame_prev", "Previous frame (pauses)", [","]),
     ("next", "Next in playlist", ["N"]),
     ("prev", "Previous in playlist", ["P"]),
+    ("chapter_next", "Next chapter", ["Ctrl+PgDown"]),                       # Phase 145b
+    ("chapter_prev", "Previous chapter", ["Ctrl+PgUp"]),
     ("channel_next", "Next TV channel", ["PgDown"]),
     ("channel_prev", "Previous TV channel", ["PgUp"]),
+    ("channel_last", "The TV channel before this one", ["Backspace"]),       # Phase 145b
+    ("tv_guide", "TV guide", ["E"]),
+    ("live", "Live TV: back to now", []),
     ("sub_cycle", "Next subtitle track (then off)", ["V"]),
     ("audio_cycle", "Next audio track", ["B"]),
     ("sub_delay_minus", "Subtitles earlier (−0.1 s)", ["G"]),
     ("sub_delay_plus", "Subtitles later (+0.1 s)", ["H"]),
+    ("what_said", "What did they say? 10 s back, with subtitles for that part", ["W"]),   # Phase 145b
+    ("find_said", "Find what was said", ["Ctrl+F"]),
     ("speed_down", "Slower", ["["]),
     ("speed_up", "Faster", ["]"]),
     ("speed_normal", "Normal speed", ["="]),

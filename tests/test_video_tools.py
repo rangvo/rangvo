@@ -59,36 +59,3 @@ def test_av1_and_ten_bit_hevc(settings, tmp_path):
     out = run_job(ConvertJob([str(src10)], "convert", "mp4_av1"), settings)
     p = probe_media(out)
     assert p.vcodec == "av1" and "10" in p.pix_fmt
-
-
-# ------------------------------------------------------------------ screen recorder
-def test_recorder_start_stop_makes_mp4(settings, tmp_path):
-    import time as _t
-    from udp.recorder import RecordOptions, Recorder, build_command
-    settings.use_gpu = False
-    o = RecordOptions(output_dir=str(tmp_path), fps=30,
-                      test_source=["-re", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30"])
-    rec = Recorder(o, settings)
-    rec.start()
-    _t.sleep(2.5)
-    out = rec.stop()
-    assert out.endswith(".mp4") and "Screen recording" in out
-    p = probe_media(out)
-    assert 1.5 < p.duration < 4.0 and (p.width, p.height) == (1280, 720)
-    assert not any(n.endswith(".mkv") for n in __import__("os").listdir(tmp_path))
-
-
-def test_recorder_windows_command_line(settings):
-    import udp.recorder as r
-    r.IS_WIN = True
-    try:
-        o = r.RecordOptions(area="region", region=(100, 50, 801, 601), fps=60, mic="Microphone (USB)",
-                            system_audio="Stereo Mix (Realtek)", webcam="HD Webcam")
-        cmd = " ".join(r.build_command(o, "out.mkv", settings))
-        assert "-f gdigrab -framerate 60" in cmd and "-offset_x 100 -offset_y 50 -video_size 800x600" in cmd
-        assert "audio=Microphone (USB)" in cmd and "audio=Stereo Mix (Realtek)" in cmd and "amix=inputs=2" in cmd
-        assert "video=HD Webcam" in cmd and "overlay=W-w-24:H-h-24" in cmd
-        cmd = r.build_command(r.RecordOptions(area="window", window_title="Notepad"), "o.mkv", settings)
-        assert "title=Notepad" in cmd
-    finally:
-        r.IS_WIN = __import__("sys").platform == "win32"

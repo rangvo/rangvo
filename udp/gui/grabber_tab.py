@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
                                QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -15,18 +15,31 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 
 from ..config import Settings
 from ..engine.media_engine import FORMAT_PRESETS
-from ..grabber import (GrabbedLink, fetch_preview, fill_sizes, grab_page, links_from_file,
-                       links_from_list, links_from_text)
+from ..grabber import (GrabbedLink, GrabError, fetch_preview, fill_sizes, grab_page, links_from_file,
+                       links_from_list, links_from_text,
+                       playlist_fields)
 from ..manager import DownloadManager
 from ..models import Kind
 from ..spider import SpiderOptions, crawl
-from ..utils import CATEGORY_NAMES, extract_urls, human_size
+from ..take import choose
+from ..utils import CATEGORY_NAMES, category_for, extract_urls, human_size
 from . import theme
 from .bridge import run_in_thread
+from .download_button import DownloadButton
 
 TYPE_LABEL = {"media": "Video (site)", "torrent": "Torrent", "gallery": "Image gallery"}
 KIND_ICON = {"media": "movie-open-outline", "torrent": "magnet", "gallery": "image-multiple-outline"}
+SITE_PAGES = 50                 # Phase 142 (his word): a site is read through his browser, one page after another
 C_NAME, C_TYPE, C_SIZE, C_DIM, C_FROM, C_LINK = range(6)
+
+
+class _Seen:
+    """What the browser knew about a video pointed at (the preview needs no second question to the site)."""
+
+    def __init__(self, title: str, duration: int, size: int, thumbnail: str):
+        self.title, self.duration, self.size, self.thumbnail = title, duration, size, thumbnail
+        self.heights: list = []
+        self.uploader = ""
 
 
 class GrabberTab(QWidget):
@@ -54,7 +67,7 @@ class GrabberTab(QWidget):
         self.input.setPlaceholderText("https://example.com/downloads   •   a YouTube playlist   •   "
                                       "or paste many links / DOIs / magnet links")
         self.input.setFixedHeight(62)
-        self.grab_btn = QPushButton(theme.icon("magnify-scan", "#ffffff"), "Grab", objectName="primary")
+        self.grab_btn = QPushButton(theme.icon("magnify-scan", "ON_ACCENT"), "Grab", objectName="primary")
         self.grab_btn.clicked.connect(self.grab)
         self.stop_btn = QPushButton(theme.icon("stop"), "Stop")
         self.stop_btn.clicked.connect(self._stop_spider)
@@ -63,6 +76,7 @@ class GrabberTab(QWidget):
         imp.setToolTip("Load links from a .txt or .csv file")
         imp.clicked.connect(self._import)
         clr = QPushButton(theme.icon("broom"), "Clear list")
+        clr.setToolTip("Clear list")
         clr.clicked.connect(self.clear)
         # Phase 95 (the owner: a court order on CaseMine – "pasted in Link Grabber, it can't extract the text"):
         # the page itself saved as a PDF, as the browser shows it (pages that build their text with scripts too)
@@ -76,11 +90,16 @@ class GrabberTab(QWidget):
         self.browser_btn.setToolTip("Grab as your browser shows it")
         self.browser_btn.clicked.connect(self.grab_via_browser)
         self.browser_btn.hide()
+        # Phase 142: "Take exactly this" – one file or video, pointed at on the page in the browser
+        self.take_btn = QPushButton(theme.icon("cursor-default-click-outline"), "Take exactly this")
+        self.take_btn.setToolTip("Point at one file or video in your browser")
+        self.take_btn.clicked.connect(self.point)
+        self._pointed: set[str] = set()              # the rows that came this way
         top = QHBoxLayout()
         top.addWidget(self.mode_page)
         top.addWidget(self.mode_site)
         top.addStretch()
-        for w in (imp, clr, self.page_pdf, self.stop_btn, self.browser_btn, self.grab_btn):
+        for w in (imp, clr, self.page_pdf, self.stop_btn, self.browser_btn, self.take_btn, self.grab_btn):
             top.addWidget(w)
 
         # ---- spider options
@@ -88,7 +107,7 @@ class GrabberTab(QWidget):
         g = QGridLayout(self.site_box)
         self.depth = QSpinBox(minimum=0, maximum=6, value=2, prefix="Depth ")
         self.depth.setToolTip("Link depth")
-        self.max_pages = QSpinBox(minimum=1, maximum=5000, value=200, suffix=" pages max")
+        self.max_pages = QSpinBox(minimum=1, maximum=SITE_PAGES, value=SITE_PAGES, suffix=" pages max")   # (Phase 142)
         self.same_site = QCheckBox("Same site only")
         self.same_site.setChecked(True)
         self.in_folder = QCheckBox("Stay inside this folder")
@@ -200,6 +219,10 @@ class GrabberTab(QWidget):
         for w in (self.presets, save_p, self.filters_b, self.check_btn):
             bar.addWidget(w)
 
+        self._narrow_btns = [imp, clr, self.page_pdf, self.pic_b, self.filters_b]      # Phase 138 (_fit_width)
+        self._narrow_words = {b: b.text() for b in (imp, clr, self.page_pdf)}
+        self._narrow = False
+
         # ---- table + preview
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Name", "Type", "Size", "Dimensions", "Found in", "Link"])
@@ -222,9 +245,16 @@ class GrabberTab(QWidget):
         self.all_tick.move(8, max(0, (self.table.horizontalHeader().sizeHint().height() - 18) // 2))
         self.table.setHorizontalHeaderItem(C_NAME, QTableWidgetItem("      Name"))
         self.table.itemChanged.connect(lambda _it: self._all_tick_look())
+        self.table.itemChanged.connect(lambda _it: self.now.following and self._any_ticked() and self.now.let_go())
+        from .empty_note import EmptyNote
+        from .row_hover import RowHover
+        self.hover = RowHover(self.table)
+        self.empty_note = EmptyNote(self.table, "link-variant", "No links yet – paste a page's address above", "Paste",
+                                    lambda: (self.input.setFocus(), self.input.paste()))
         self.preview_img = QLabel("Select an item to preview it", objectName="hint")
         self.preview_img.setAlignment(Qt.AlignCenter)
         self.preview_img.setMinimumSize(220, 180)
+        self.preview_img.setProperty("room", True)          # (Phase 141: pure grey around a picture)
         self.preview_info = QLabel("", objectName="hint")
         self.preview_info.setWordWrap(True)
         self.pv = pv = QFrame(objectName="card")
@@ -258,8 +288,9 @@ class GrabberTab(QWidget):
         fbtn.clicked.connect(self._browse)
         self.later = QPushButton(theme.icon("playlist-plus"), "Add to queue")
         self.later.clicked.connect(lambda: self.download(False))
-        self.now = QPushButton(theme.icon("download", "#ffffff"), "Download selected", objectName="primary")
-        self.now.clicked.connect(lambda: self.download(True))
+        self.now = DownloadButton("Download selected")
+        self.now.clicked.connect(lambda: self.now.take_click() or self.download(True))
+        self.now.let_free.connect(self._now_free)
         bottom = QHBoxLayout()
         bottom.addWidget(QLabel("Video quality"))
         bottom.addWidget(self.quality)
@@ -267,6 +298,10 @@ class GrabberTab(QWidget):
         bottom.addWidget(fbtn)
         bottom.addWidget(self.later)
         bottom.addWidget(self.now)
+        # (Phase 139: they looked ready over an empty list; 141: while it follows downloads the button works too)
+        ready.needs(self.take_btn, self.linked_browser, "Needs the Rangvo extension, in an open browser")
+        ready.needs(self.later, self._any_ticked, "Tick a link first")
+        ready.needs(self.now, lambda: self.now.following or self._any_ticked(), "Tick a link first")
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -333,6 +368,32 @@ class GrabberTab(QWidget):
             self._show(self.links + new, check=bool(new))
         return len(new)
 
+    # ---- Phase 138: a small window – the rows' lesser buttons become icons (their names on hover)
+    NARROW_MIN = 840
+
+    def minimumSizeHint(self):
+        h = super().minimumSizeHint()
+        return QSize(min(h.width(), self.NARROW_MIN), h.height())
+
+    def event(self, e):
+        done = super().event(e)
+        if e.type() in (QEvent.Resize, QEvent.LayoutRequest) and hasattr(self, "_narrow_btns"):
+            self._fit_width()
+        return done
+
+    def _fit_width(self) -> None:
+        if not self._narrow:
+            self._words_need = super().minimumSizeHint().width()     # (with every word shown)
+        narrow = self.width() < self._words_need
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        for b in self._narrow_btns:
+            if b in self._narrow_words:
+                b.setText("" if narrow else self._narrow_words[b])
+            else:
+                b.setToolButtonStyle(Qt.ToolButtonIconOnly if narrow else Qt.ToolButtonTextBesideIcon)
+
     def clear(self):
         self._new_gen()                          # a grab / crawl still running no longer fills the list
         if getattr(self, "_spider_stop", None):
@@ -348,8 +409,12 @@ class GrabberTab(QWidget):
     def _import(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import links", "", "Link lists (*.txt *.csv *.html *.htm);;All files (*)")
         if path:
-            n = self.add_links(links_from_file(path))
-            self.status.setText(f"Imported {n} new link(s) from {os.path.basename(path)}")
+            self.import_list(path)
+
+    def import_list(self, path: str) -> None:
+        """(30 Dec 2026: also a list dropped on the page)"""
+        n = self.add_links(links_from_file(path))
+        self.status.setText(f"Imported {n} new link(s) from {os.path.basename(path)}")
 
     def save_page_pdf(self):
         """The page in the box (one web address) goes to Downloads as a PDF of the page: its article when it has
@@ -372,8 +437,64 @@ class GrabberTab(QWidget):
             names = []
         return names[0] if names else ""
 
+    # ------------------------------------------------------------ "Take exactly this" (Phase 142)
+    def point(self) -> None:
+        """The page comes to the front in the browser, ready to point (no address: the tab looked at last)."""
+        urls = extract_urls(self.input.toPlainText().strip())
+        name, link = self.linked_browser() or "your browser", self.browser_link
+        self.status.setToolTip("")
+        self.status.setText(f"Point at the file or video in {name}. Esc stops.")
+        run_in_thread(lambda: link.pick(urls[0] if urls else ""), lambda why: why and self._fail(why), self._fail)
+
+    def take(self, req: dict, on_item=None, folder: str = "") -> None:
+        """The one thing the person pointed at: a row of its own, downloading at once with the quality and folder chosen
+        here. `on_item(item)`: told which download it became."""
+        run_in_thread(lambda: choose(req, self.m.detect_kind), lambda t: self._taken(req, t, on_item, folder), self._fail)
+
+    def _taken(self, req: dict, t, on_item=None, folder: str = "") -> None:
+        media = t.kind == Kind.MEDIA.value
+        row = GrabbedLink(t.url, t.name, "Video" if media or req["kind"] == "video" else "Images" if req["kind"] == "image"
+                          else category_for(t.filename or t.name), t.kind, "pointed", size=req["size"] or None)
+        fields = {**t.fields, "save_dir": folder or self.folder.text().strip() or None, "filename": t.filename}
+        if media:
+            fields.update(media_format=self.quality.currentData(), media_title=req["name"], thumb_url=t.picture,
+                          duration=float(req["length"]))
+        with self.m.lock:                                # (pointed at twice: the download that runs already)
+            item = next((i for i in self.m.items.values() if i.url == t.url and
+                         i.status in ("queued", "downloading", "processing")), None)
+        if item is None:
+            item = self.m.add(t.url, start_now=True, kind=t.kind, **fields)
+        if t.picture:
+            self.__dict__.setdefault("_media_cache", {})[t.url] = _Seen(t.name, req["length"], req["size"], t.picture)
+        self._sync_checks()
+        known = self.m.items                             # (what was pointed at before and is finished leaves the list)
+        busy = {i.url for i in known.values() if i.status not in ("completed",)}
+        kept = [x for x in self.links if x.url != t.url and not (x.source == "pointed" and x.url not in busy)]
+        self._pointed = {t.url} | {x.url for x in kept if x.source == "pointed"}
+        self.links = [row, *kept]
+        self._fill()
+        self.count_changed.emit(len(self.links))
+        self.table.selectRow(0)
+        what = {"video": "video", "image": "picture"}.get(req["kind"], "file")
+        self.status.setToolTip("")
+        self.status.setText(f"Taken from {req['browser'] or 'your browser'}: the one {what} you pointed at")
+        self.now.follow([i for i in known.values() if i.url in self._pointed and i.status != "completed"] or [item], self.m)
+        if on_item is not None:
+            on_item(item)
+
+    def _now_free(self) -> None:
+        """The downloads the main button followed are done: the rows pointed at are no longer ticked (a second click would
+        fetch them again)."""
+        self.now.set_ready("Download selected")
+        for r, x in enumerate(self.links):
+            if x.url in self._pointed and r < self.table.rowCount():
+                x.checked = False
+                self.table.item(r, C_NAME).setCheckState(Qt.Unchecked)
+        self._pointed = set()
+
     def _sync_browser_btn(self) -> None:
         name = self.linked_browser()
+        self.take_btn.setVisible(not self.mode_site.isChecked())
         self.browser_btn.setVisible(bool(name) and not self.mode_site.isChecked())
         if name:
             self.browser_btn.setText(f"Through {name}")
@@ -382,8 +503,9 @@ class GrabberTab(QWidget):
         super().showEvent(e)
         self._sync_browser_btn()
 
-    def grab_via_browser(self):
-        """Phase 104: the page read by your browser (opened in a background tab and closed again)."""
+    def grab_via_browser(self, _checked: bool = False, refused_first: str = ""):
+        """Phase 104: the page read by your browser (opened in a background tab and closed again). `refused_first`:
+        the site had refused Rangvo itself (Phase 139), with that message."""
         urls = extract_urls(self.input.toPlainText().strip())
         if not urls:
             QMessageBox.information(self, "Link Grabber", "Paste the page's link first.")
@@ -393,7 +515,8 @@ class GrabberTab(QWidget):
         link = self.browser_link
         self.grab_btn.setEnabled(False)
         self.browser_btn.setEnabled(False)
-        self.status.setText(f"{name} is opening the page in the background…")
+        self.status.setText(f"The site refused Rangvo – reading the page through {name}…" if refused_first else
+                            f"{name} is opening the page in the background…")
         include = self.images.isChecked()
         gen = self._new_gen()
 
@@ -415,13 +538,18 @@ class GrabberTab(QWidget):
                 self.status.setText(f"{name} found no links on that page.")
                 return
             run_in_thread(lambda: links_from_list(res["links"], res["url"], include),
-                          lambda r: gen == self._gen and self._show(r),
+                          lambda r: gen == self._gen and shown(r),
                           lambda e: gen == self._gen and self._fail(e))
+
+        def shown(r):
+            self._show(r)
+            if refused_first:
+                self.status.setText(f"{len(r)} link(s) found, read through {name}")
 
         def fail(e):
             self.browser_btn.setEnabled(True)
             if gen == self._gen:
-                self._fail(str(e))
+                self._fail(refused_first or str(e), plain=self._refused_text(url) if refused_first else "")
 
         run_in_thread(work, done, fail)
 
@@ -437,15 +565,38 @@ class GrabberTab(QWidget):
         self.status.setText("Grabbing…")
         include = self.images.isChecked()
 
+        refused = []
+
         def work():
             if len(urls) == 1:
-                return grab_page(urls[0], self.s, include_images=include, cookies=self.cookies,
-                                 cookie_url=self.cookie_url)
+                try:
+                    return grab_page(urls[0], self.s, include_images=include, cookies=self.cookies,
+                                     cookie_url=self.cookie_url)
+                except GrabError as e:
+                    if e.kind == "refused":
+                        refused.append(urls[0])
+                    raise
             return links_from_text(text)
 
         gen = self._new_gen()
-        run_in_thread(work, lambda r: gen == self._gen and self._show(r),
-                      lambda e: gen == self._gen and self._fail(e))
+
+        def fail(e):
+            if gen != self._gen:
+                return
+            if refused and self.linked_browser():        # Phase 139: what the button "Through Edge" does, by itself
+                self.grab_via_browser(refused_first=str(e))
+            elif refused:
+                self._fail(str(e), plain=self._refused_text(refused[0]))
+            else:
+                self._fail(e)
+
+        run_in_thread(work, lambda r: gen == self._gen and self._show(r), fail)
+
+    @staticmethod
+    def _refused_text(url: str) -> str:
+        from urllib.parse import urlparse
+        return (f"{urlparse(url).netloc or url} doesn't let programs read this page.\n\nOpen it in your browser, "
+                "right-click the page and choose “Grab all links on this page” (the Rangvo extension).")
 
     def _new_gen(self) -> int:
         """Each grab / crawl gets a number; a result for an older one (after Clear list) is dropped."""
@@ -462,8 +613,11 @@ class GrabberTab(QWidget):
         stop = self._spider_stop
         self.grab_btn.setEnabled(False)
         self.stop_btn.show()
-        self.status.setText("Crawling…")
+        name = self.linked_browser()                 # Phase 142: read as the browser shows it, when one is linked
+        how = f"Reading the site through {name}" if name else "Crawling"
+        self.status.setText(how + "…")
         progress = {"v": 0, "f": 0}
+        read = (lambda u: None if stop.is_set() else self.browser_link.read_page(u)) if name else None
 
         def prog(visited, found, page):
             progress.update(v=visited, f=found)
@@ -474,7 +628,8 @@ class GrabberTab(QWidget):
             if gen != self._gen:
                 return                               # (a newer crawl owns the Stop button now)
             self.stop_btn.hide()
-            self.status.setText(f"Crawled {res.pages_visited} page(s)"
+            self.status.setText((f"Read {res.pages_visited} page(s) through {name}" if name else
+                                 f"Read {res.pages_visited} page(s) without your browser (none is linked)")
                                 + (f", {res.pages_skipped_robots} blocked by robots.txt" if res.pages_skipped_robots else "")
                                 + f" · {len(res.links)} file(s) found")
             self._show(res.links, keep_status=True)
@@ -487,22 +642,23 @@ class GrabberTab(QWidget):
         from PySide6.QtCore import QTimer
         t = QTimer(self, interval=500)
         t.timeout.connect(lambda: (self.status.setText(
-            f"Crawling… {progress['v']} page(s) read · {progress['f']} file(s) found") if not stop.is_set() else None)
+            f"{how}… {progress['v']} page(s) read · {progress['f']} file(s) found") if not stop.is_set() else None)
             if self.stop_btn.isVisible() else t.stop())
         t.start()
-        run_in_thread(lambda: crawl(url, self.s, opts, stop, prog, self.cookies, self.cookie_url), done, fail)
+        run_in_thread(lambda: crawl(url, self.s, opts, stop, prog, self.cookies, self.cookie_url, read), done, fail)
 
     def _stop_spider(self):
         if self._spider_stop:
             self._spider_stop.set()
         self.status.setText("Stopping…")
 
-    def _fail(self, msg):
+    def _fail(self, msg, plain: str = ""):
+        """`plain` (Phase 139): the short words to show; `msg`, with the site's codes, stays in the tooltip."""
         self.grab_btn.setEnabled(True)
-        first = msg.splitlines()[0] if msg else "Failed"
+        first = (plain or msg).splitlines()[0] if msg else "Failed"
         self.status.setText(f"<span style='color:{theme.ERR}'>{first[:110]}{'…' if len(first) > 110 else ''}</span>")
         self.status.setToolTip(msg)
-        QMessageBox.warning(self, "Link Grabber", msg)
+        QMessageBox.warning(self, "Link Grabber", plain or msg)
 
     def _show(self, links, check: bool = True, keep_status: bool = False):
         if not self.stop_btn.isVisible():
@@ -657,6 +813,10 @@ class GrabberTab(QWidget):
             self.all_tick.setChecked(on)
         self.all_tick.setEnabled(bool(rows))
 
+    def _any_ticked(self) -> bool:
+        return any(self.table.item(r, 0) and self.table.item(r, 0).checkState() == Qt.Checked
+                   and not self.table.isRowHidden(r) for r in range(self.table.rowCount()))
+
     def _check_all(self, on):
         for r in range(self.table.rowCount()):
             if not self.table.isRowHidden(r):
@@ -733,7 +893,7 @@ class GrabberTab(QWidget):
             info.append(f"{l.width} × {l.height} px {l.fmt}")
         self.preview_info.setText("\n".join(info) + f"\n{l.url}")
         self.preview_img.setPixmap(QPixmap())
-        if l.kind == Kind.MEDIA.value:
+        if l.kind == Kind.MEDIA.value or l.url in self.__dict__.get("_media_cache", {}):
             self._preview_media(l, token)                 # Phase 102: a video's title, length, size, picture
             return
         if l.category != "Images" or l.kind != Kind.HTTP.value:
@@ -830,19 +990,24 @@ class GrabberTab(QWidget):
             return
         folder = self.folder.text().strip() or None
         page = (self.input.toPlainText().strip().splitlines() or [""])[0]
-        for l in chosen:
-            fields = {"save_dir": folder}
-            if l.kind == Kind.MEDIA.value:
-                fields["media_format"] = self.quality.currentData()
-            elif l.source == "a (download)" and l.name:
-                fields["filename"] = l.name
-            if self.cookies and l.kind != Kind.TORRENT.value:
-                # the page's login, marked as the page's: the engines only send it to that same website, so a
-                # link to another site never gets it (Phase 26 – before, every link got the page's cookies)
-                fields["cookies"] = self.cookies
-                fields["cookie_url"] = self.cookie_url or page
-                fields["referer"] = page
-            self.m.add(l.url, start_now=start_now, kind=l.kind, **fields)
+        begun = []
+        with self.m.together():
+            for l in chosen:
+                fields = {"save_dir": folder}
+                if l.kind == Kind.MEDIA.value:
+                    fields["media_format"] = self.quality.currentData()
+                    fields.update(playlist_fields(l, folder or "", fields["media_format"] or ""))   # (Phase 142)
+                elif l.source == "a (download)" and l.name:
+                    fields["filename"] = l.name
+                if self.cookies and l.kind != Kind.TORRENT.value:
+                    # the page's login, marked as the page's: the engines only send it to that same website, so a
+                    # link to another site never gets it (Phase 26 – before, every link got the page's cookies)
+                    fields["cookies"] = self.cookies
+                    fields["cookie_url"] = self.cookie_url or page
+                    fields["referer"] = page
+                begun.append(self.m.add(l.url, start_now=start_now, kind=l.kind, **fields))
+        if start_now:
+            self.now.follow(begun, self.m)               # (Phase 141: coming back here, it shows how far they are)
         done = {l.url for l in chosen}
         self.links = [l for l in self.links if l.url not in done]      # downloaded ones leave the list
         self._fill()
@@ -850,5 +1015,5 @@ class GrabberTab(QWidget):
         win = self.window()
         if hasattr(win, "statusBar"):
             win.statusBar().showMessage(f"Added {len(chosen)} download(s)", 4000)
-        if hasattr(win, "show_downloads"):
-            win.show_downloads()
+        if hasattr(win, "links_added"):
+            win.links_added(len(chosen))

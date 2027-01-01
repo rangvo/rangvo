@@ -30,7 +30,9 @@ from .. import finder as fd
 from ..config import Settings
 from ..manager import DownloadManager
 from ..utils import human_size
-from . import theme
+from .steps import Stepwise
+from .download_button import SAVED_MS, DownloadButton, state_of, words
+from . import ready, theme
 from .bridge import init_ui_relay, run_in_thread, ui
 from .files import open_file, show_in_folder
 
@@ -116,6 +118,8 @@ STATE_TEXT = {"": ("", ""), "checking": ("Checking…", "muted"), "queued": ("Wa
 CHECK_TEXT = {"ok": ("✓ Real file", "ok"), "unchecked": ("Reachable", "muted"), "web page": ("✗ A web page", "err"),
               "mismatch": ("✗ Not that type", "err"), "disguised": ("⚠ Disguised program", "err"),
               "unreachable": ("✗ Not reachable", "err"), "refused": ("Refuses apps", "warn")}
+POINT_AT = {"web page": "The site shows a page here, not the file itself.", "refused": "The site lets only browsers in.",
+            "mismatch": "This address gives something else.", "unreachable": "Rangvo couldn't open this address."}
 BAD_CHECKS = {"web page", "mismatch", "disguised", "unreachable"}
 
 
@@ -309,8 +313,10 @@ class PreviewPanel(QFrame):
         cm.addAction("Copy as BibTeX").triggered.connect(lambda: self._cite("bibtex"))
         cm.addAction("Copy as APA").triggered.connect(lambda: self._cite("apa"))
         self.cite_b.setMenu(cm)
-        self.get_b = QPushButton(theme.icon("download", "#ffffff"), "Download this", objectName="primary")
+        self.get_b = DownloadButton("Download this")
         self.get_b.clicked.connect(self._main_action)
+        self._saved_t = QTimer(self, singleShot=True, interval=SAVED_MS)
+        self._saved_t.timeout.connect(lambda: self.show_state(self.state, self.item, self.path))
         # Phase 63: what is happening to this file – progress while it downloads, Open / Show in folder after
         self.state_l = _label("", hint=False)
         self.state_l.setWordWrap(True)
@@ -333,13 +339,19 @@ class PreviewPanel(QFrame):
         btns.addWidget(self.copy_b, 0, 1)
         btns.addWidget(self.cite_b, 0, 2)
         btns.addWidget(self.state_l, 1, 0, 1, 3)
-        btns.addWidget(self.prog, 2, 0, 1, 3)
-        btns.addWidget(self.get_b, 3, 0, 1, 3)
+        # Phase 142: this result's address shows a page, not the file: he points at the file there
+        self.take_b = QPushButton(theme.icon("cursor-default-click-outline"), "Take exactly this")
+        self.take_b.setToolTip("Point at the file in your browser")
+        self.take_b.clicked.connect(lambda: self.f and self.page.point(self.f))
+        ready.needs(self.take_b, self.page.linked_browser, "Needs the Rangvo extension, in an open browser")
+        btns.addWidget(self.take_b, 2, 0, 1, 3)
+        btns.addWidget(self.prog, 3, 0, 1, 3)
+        btns.addWidget(self.get_b, 4, 0, 1, 3)
         after = QHBoxLayout()                            # (two equal buttons: both names fit)
         after.addWidget(self.folder_b, 1)
         after.addWidget(self.again_b, 1)
-        btns.addLayout(after, 4, 0, 1, 3)
-        btns.addWidget(self.torrent_b, 5, 0, 1, 3)
+        btns.addLayout(after, 5, 0, 1, 3)
+        btns.addWidget(self.torrent_b, 6, 0, 1, 3)
         self.auto = QCheckBox("Pictures for all results")
         self.auto.setToolTip("Pictures for all results")
         self.auto.setChecked(bool(page.s.finder_previews))
@@ -375,7 +387,7 @@ class PreviewPanel(QFrame):
         for w in (self.title, self.what, self.page_b, self.copy_b, self.get_b):
             w.setVisible(has)
         if not has:
-            for w in (self.state_l, self.prog, self.folder_b, self.again_b):
+            for w in (self.state_l, self.prog, self.folder_b, self.again_b, self.take_b):
                 w.hide()
         self.torrent_b.setVisible(has and bool(f.torrent) and (f.size or 0) >= TORRENT_FROM)
         self.cite_b.setVisible(has and bool(f.author or f.doi or f.isbn))   # a paper or book to cite
@@ -435,11 +447,32 @@ class PreviewPanel(QFrame):
             "library": ("Open", True, "✓ A book with this title is in your Library already."),
         }
         text, enabled, line = texts.get(state, texts[""])
-        self.get_b.setText(text)
-        self.get_b.setEnabled(enabled)
-        self.get_b.setIcon(theme.icon({"done": "open-in-app", "disk": "open-in-app", "library": "open-in-app",
-                                       "paused": "play",
-                                       "failed": "refresh"}.get(state, "download"), "#ffffff"))
+        point = state in ("", "failed") and (state == "failed" or self.f.checked in POINT_AT)       # (Phase 142)
+        self.take_b.setVisible(point)
+        if point and not line:
+            line = POINT_AT.get(self.f.checked, "")
+        # Phase 141: the button is the progress – the ring fills with the real bytes, a click pauses; "Saved" for a moment
+        was = getattr(self, "_shown_state", ("", None))
+        self._shown_state = (state, self.f)
+        self._saved_t.stop() if state != "done" else None
+        ring = {"checking": "waiting", "queued": "waiting", "paused": "paused", "failed": "failed"}.get(state, "")
+        part = min(1.0, item.downloaded / item.size) if item is not None and item.size else 0.0
+        if state == "active":
+            ring, part = state_of(item) if item is not None else ("unknown", 0.0)
+        if state == "done" and was[0] in ("active", "queued") and was[1] is self.f:
+            self.get_b.set_state("saved", 1.0, "Saved")
+            self._saved_t.start()
+        elif state == "done" and self._saved_t.isActive():
+            pass
+        elif ring:
+            self.get_b.set_state(ring, part, words(ring, part, item) if item is not None and state != "queued" else text)
+        else:
+            self.get_b.setText(text)
+            if state in ("done", "disk", "library"):
+                self.get_b.set_icon("open-in-app")
+            else:
+                self.get_b.set_state("ready", 0, text)
+        self.get_b.setEnabled(enabled or state in ("active", "queued"))
         self.state_l.setText(line)
         if state == "done" and getattr(item, "checksum_ok", None) is True:
             line += " · identical to the publisher's file (checksum)"
@@ -465,6 +498,9 @@ class PreviewPanel(QFrame):
             return
         if st in ("done", "disk", "library") and self.path:
             open_file(self, self.path)
+        elif st in ("active", "queued") and self.item is not None:         # (Phase 141)
+            self.page.m.pause(self.item.id)
+            self.page.refresh_states()
         elif st in ("paused", "failed") and self.item is not None:
             self.page.m.start(self.item.id)
             self.page.refresh_states()
@@ -500,9 +536,13 @@ class PreviewPanel(QFrame):
         self.what.setText("Loading a preview…" if loading else what)
 
 
-class FinderPage(QWidget):
-    def __init__(self, manager: DownloadManager, settings: Settings, parent=None, library=None):
+class FinderPage(QWidget, Stepwise):
+    def __init__(self, manager: DownloadManager, settings: Settings, parent=None, library=None, in_steps: bool = False):
         super().__init__(parent)
+        self.start_making(self._make(manager, settings, library), in_steps)
+
+    def _make(self, manager: DownloadManager, settings: Settings, library):
+        """Phase 141: in small steps (`steps.py`), so the window answers in between."""
         self.m = manager
         self.s = settings
         init_ui_relay()
@@ -520,6 +560,9 @@ class FinderPage(QWidget):
         self._peeking: set = set()
         self._peek_timer = QTimer(self, singleShot=True, interval=400)
         self._peek_timer.timeout.connect(self._peek_visible)
+        self._touched = False                     # Phase 139: you clicked or scrolled in the results
+        self._sink_timer = QTimer(self, singleShot=True, interval=700)
+        self._sink_timer.timeout.connect(self._sink)
         self.res: fd.SearchResult | None = None
         self.files: list[fd.Found] = []           # what the table shows, row by row
         self._stop: threading.Event | None = None
@@ -533,6 +576,9 @@ class FinderPage(QWidget):
         self._state_timer = QTimer(self, interval=800)      # the Status column follows the downloads
         self._state_timer.timeout.connect(self.refresh_states)
         self._prev_stop = threading.Event()
+        self.browsers = lambda: None              # Phase 142: the linked browsers (udp.browser_link.BrowserLinks)
+        self._points: dict[str, fd.Found] = {}    # token -> the result he is pointing for
+        self._taken: dict[str, str] = {}          # a result's address -> the download taken for it
         self._migrate()
 
         self.query = QLineEdit(placeholderText="e.g.  sabiston textbook of surgery   ·   solar cell efficiency   ·   "
@@ -570,7 +616,7 @@ class FinderPage(QWidget):
         self.places_menu = QMenu(self.places_b)
         self.places_menu.aboutToShow.connect(self._fill_places)
         self.places_b.setMenu(self.places_menu)
-        self.go = QPushButton(theme.icon("magnify", "#ffffff"), "Search", objectName="primary")
+        self.go = QPushButton(theme.icon("magnify", "ON_ACCENT"), "Search", objectName="primary")
         self.go.clicked.connect(self.search)
         self.stop_b = QPushButton(theme.icon("stop"), "Stop")
         self.stop_b.clicked.connect(self._stop_search)
@@ -584,6 +630,7 @@ class FinderPage(QWidget):
                            "shows where it looks and lets you add your own.")
         self.note.setToolTip("Free, legal sources")
 
+        yield
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -594,6 +641,11 @@ class FinderPage(QWidget):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(THUMB.height() + 12)
         self.table.setItemDelegateForColumn(C_TITLE, TitleDelegate(self.table))
+        from .empty_note import EmptyNote
+        from .row_hover import RowHover
+        self.hover = RowHover(self.table)
+        self.empty_note = EmptyNote(self.table, "file-search-outline", "Nothing searched yet", "Type a few words",
+                                    lambda: self.query.setFocus())
         h = self.table.horizontalHeader()
         h.setSectionResizeMode(C_TITLE, QHeaderView.Stretch)
         for c in (C_MATCH, C_TYPE, C_LANG, C_SIZE, C_STATE, C_SOURCE):
@@ -611,8 +663,12 @@ class FinderPage(QWidget):
         self.table.currentCellChanged.connect(lambda *_a: self._selected_changed())
         QShortcut(QKeySequence(Qt.Key_Space), self.table, activated=self._tick_selected, context=Qt.WidgetShortcut)
         self.table.verticalScrollBar().valueChanged.connect(lambda _v: self._peek_timer.start())
+        self.table.verticalScrollBar().actionTriggered.connect(self._list_touched)          # (Phase 139)
+        self.table.cellPressed.connect(self._list_touched)
 
+        yield
         self.panel = PreviewPanel(self)
+        yield
         split = QSplitter()
         split.addWidget(self.table)
         split.addWidget(self.panel)
@@ -655,8 +711,9 @@ class FinderPage(QWidget):
         self.all_b = QPushButton("Tick all")
         self.all_b.setToolTip("Tick all (Space)")
         self.all_b.clicked.connect(self._tick_toggle)
-        self.dl_b = QPushButton(theme.icon("download", "#ffffff"), "Download ticked", objectName="primary")
-        self.dl_b.clicked.connect(lambda: self.download())
+        self.dl_b = DownloadButton("Download ticked")
+        self.dl_b.clicked.connect(lambda: self.dl_b.take_click() or self.download())
+        self.dl_b.let_free.connect(self._update_buttons)
         bottom = QHBoxLayout()
         bottom.addWidget(self.folder, 1)
         bottom.addWidget(fb)
@@ -779,6 +836,7 @@ class FinderPage(QWidget):
         sources = list(self.s.finder_sources or fd.DEFAULT_SOURCES)
         self._sgen += 1
         gen = self._sgen
+        self._touched = False
         self._live, self._answered = [], 0
         self._asked = len([k for k in sources if k in fd.SOURCES or k.startswith("my:")])
         q, qkind, _exts = fd.parse_query(text, kind)
@@ -905,6 +963,7 @@ class FinderPage(QWidget):
             got = self._peeked.get(f.url)
             if got is not None:
                 self._apply_peek(f, got)
+        self.files = self._order_files(self.files)
         t = self.table
         t.blockSignals(True)
         t.setRowCount(0)
@@ -1044,6 +1103,25 @@ class FinderPage(QWidget):
 
             run_in_thread(lambda look=look: fd.peek(look, self.s), done, failed)
 
+    # ---- Phase 139 (his first screens were full of "✗ Not reachable", the files to download lay under them)
+    @staticmethod
+    def _order_files(files: list) -> list:
+        """What can't be downloaded goes to the end; else the order stays (the best match first)."""
+        return sorted(files, key=lambda f: f.checked in BAD_CHECKS)
+
+    def _sink(self) -> None:
+        """The quick looks after a search found more that can't be had: down with it – until you work in the list."""
+        if self._touched or self._stop is not None or self.res is None or self._ticked():
+            return
+        if [f.url for f in self._order_files(self.files)] != [f.url for f in self.files]:
+            first = self.table.currentRow() <= 0
+            self._fill()
+            if first and self.files:
+                self.table.setCurrentCell(0, C_TITLE)
+
+    def _list_touched(self, *_a) -> None:
+        self._touched = True
+
     def _peeked_one(self, url: str):
         for r, f in enumerate(self.files):
             if f.url != url:
@@ -1059,6 +1137,8 @@ class FinderPage(QWidget):
                 title.setData(LOOK_ROLE, "weak")
             if self.panel.f is f:
                 self.panel.show_found(f)
+            if f.checked in BAD_CHECKS:
+                self._sink_timer.start()
         self.refresh_states()
 
     def _library_index(self, fresh: bool = False) -> dict:
@@ -1097,7 +1177,42 @@ class FinderPage(QWidget):
             for u in (getattr(it, "url", ""), getattr(it, "page_url", ""), getattr(it, "final_url", "")):
                 if u:
                     idx[u] = it
+        known = {getattr(i, "id", ""): i for i in items}
+        for u, ident in self._taken.items():                   # Phase 142: taken by pointing
+            if ident in known:
+                idx[u] = known[ident]
         return idx
+
+    # ------------------------------------------------------------- "Take exactly this" (Phase 142)
+    def linked_browser(self) -> str:
+        try:
+            link = self.browsers()
+            return (link.browsers() or [""])[0] if link is not None else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def point(self, f: fd.Found) -> None:
+        """The result's page comes to the front in the browser, ready to point; what he takes belongs to this result."""
+        import secrets
+        token, link = secrets.token_hex(8), self.browsers()
+        self._points = dict(list(self._points.items())[-20:])
+        self._points[token] = f
+        self.status.setText(f"Point at the file in {self.linked_browser()}. Esc stops.")
+        run_in_thread(lambda: link.pick(f.page or f.url, token), lambda why: why and self.status.setText(why),
+                      self.status.setText)
+
+    def take(self, req: dict, grabber) -> bool:
+        """What he pointed at for one of these results. False: it isn't for this page."""
+        f = self._points.get(req.get("token") or "")
+        if f is None:
+            return False
+
+        def begun(item):
+            self._taken[f.url] = item.id
+            self.status.setText(f"Taken from {req['browser'] or 'your browser'}: the one file you pointed at")
+            self.refresh_states()
+        grabber.take(req, begun, self.folder.text().strip())
+        return True
 
     def state_of(self, f: fd.Found) -> tuple[str, object, str]:
         return download_state(f, self._items_index(), self.s, self.folder.text().strip(), self._checking,
@@ -1271,8 +1386,10 @@ class FinderPage(QWidget):
 
     def _update_buttons(self):
         n = len(self._ticked()) if self.files else 0
-        self.dl_b.setEnabled(n > 0)
-        self.dl_b.setText(f"Download ticked ({n})" if n else "Download ticked")
+        if n and self.dl_b.following:                                    # (Phase 141: new ones are ticked: those come first)
+            self.dl_b.let_go()
+        self.dl_b.setEnabled(n > 0 or self.dl_b.following)
+        self.dl_b.set_ready(f"Download ticked ({n})" if n else "Download ticked")
         self.all_b.setEnabled(bool(self.files))
         self.clear_b.setEnabled(bool(self.files) or self.res is not None)
         self.all_b.setText("Untick all" if n else "Tick all")
@@ -1443,15 +1560,15 @@ class FinderPage(QWidget):
                 return list(zip(chosen, pool.map(lambda f: fd.check(f, self.s), chosen)))
 
         def done(results):
-            added, refused, sent = 0, [], set()
+            added, refused, sent, begun = 0, [], set(), []
             for f, (verdict, msg, _size, final) in results:
                 self._checking.discard(f.url)
                 if verdict in ("ok", "unchecked"):
                     try:
-                        self.m.add(final or f.url, start_now=True, filename=f.name, save_dir=folder,
+                        begun.append(self.m.add(final or f.url, start_now=True, filename=f.name, save_dir=folder,
                                    source="finder", public_only=True,
                                    page_url=f.url if final and final != f.url else None,
-                                   expected_checksum=f.checksum or None)    # (Phase 105: compared when done)
+                                   expected_checksum=f.checksum or None))   # (Phase 105: compared when done)
                     except Exception as e:  # noqa: BLE001  (Phase 61: a clean line, never a traceback)
                         refused.append(f"{f.name}: couldn't be added ({fd.clean_text(str(e), 80) or 'error'})")
                         continue
@@ -1464,6 +1581,8 @@ class FinderPage(QWidget):
                 if f.url in sent and self.table.item(r, C_TICK) is not None:
                     self.table.item(r, C_TICK).setCheckState(Qt.Unchecked)
             self.table.blockSignals(False)
+            if len(chosen) > 1:                          # (one file: the button beside its picture shows it)
+                self.dl_b.follow(begun, self.m)
             self._update_buttons()
             self._checking -= {f.url for f in chosen}
             self.refresh_states()

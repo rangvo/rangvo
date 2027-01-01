@@ -365,7 +365,8 @@ def test_editor_buttons_and_menus_wait_for_clips(qapp_85, editor, media):  # noq
 def test_explanations_moved_into_help_and_tips():
     from udp import app_keys
     from udp.help_text import MORE_TIPS
-    assert sum(len(t) for t in MORE_TIPS.values()) == 36            # (Phase 91: seven new tips)
+    assert sum(len(t) for t in MORE_TIPS.values()) == 34            # (Phase 91: seven new tips; 31 Dec 2026: two belong to
+    #                                                                 a page only some copies have, they came along with it)
     for area, tips in MORE_TIPS.items():
         assert area in dict(app_keys.AREAS) or area == "player"
         assert all(t in app_keys.TIPS[area] for t in tips)

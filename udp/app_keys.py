@@ -9,6 +9,8 @@ next time the app starts). Keys are Qt's portable text ("Ctrl+N", "Shift+Del").
 """
 from __future__ import annotations
 
+from . import extra_tab
+
 # (area id, name shown)
 AREAS: list[tuple[str, str]] = [
     ("app", "Everywhere in the app"),
@@ -26,11 +28,28 @@ AREAS: list[tuple[str, str]] = [
     ("pdftools", "PDF tools – Merge, Compress, Convert, OCR, Compare …"),
     ("grabber", "Link Grabber"),
     ("images", "Images"),
-    ("recorder", "Screen Recorder"),
     ("library", "Library – your shelf"),
     ("settings", "Settings – what the options mean"),
 ]
+_TAB = extra_tab.tab()                   # (31 Dec 2026: a page only some copies have)
+if _TAB:
+    AREAS.insert([a for a, _n in AREAS].index("library"), _TAB.NAV[1][0][:2])
 AREA_NAMES = dict(AREAS)
+
+# The pages from top to bottom of the menu: the nth has Ctrl+n (Phase 141, the owner: "the keyboard shortcuts are not in order").
+# (page, action id, label) – the ids stay, so a key someone changed himself still opens the page he meant
+PAGES: list[tuple[str, str, str]] = [
+    ("downloads", "app.page1", "Go to Downloads"),
+    ("grabber", "app.page2", "Go to Link Grabber"),
+    ("search", "app.find_files", "Go to Find Files"),
+    ("video", "app.page3", "Go to Video & Audio"),
+    ("images", "app.page4", "Go to Images"),
+    ("pdf", "app.page5", "Go to PDF Tools"),
+    ("player", "app.page7", "Go to Player"),
+    ("library", "app.page8", "Go to Library & Reader"),
+]
+if _TAB:
+    PAGES.insert([p for p, _a, _l in PAGES].index("player"), (_TAB.NAV[1][0][0], *_TAB.ACTION))
 
 # (action id, area, label, default keys, changeable)
 ACTIONS: list[tuple[str, str, str, list[str], bool]] = [
@@ -38,19 +57,12 @@ ACTIONS: list[tuple[str, str, str, list[str], bool]] = [
     ("app.paste", "app", "Paste links (outside a text box: opens Add download)", ["Ctrl+V"], False),
     ("app.settings", "app", "Settings", ["Ctrl+,"], True),
     # (106.1: the labels are what you see in Settings – plain words, no developer notes)
-    ("app.find_files", "app", "Go to Find Files", ["Ctrl+9"], True),                       # (Ctrl+K until 2.66)
     ("app.global_search", "app", "Find anything – a tool, an action or one of your files",
      ["Ctrl+K", "Ctrl+Shift+F"], True),
     ("app.screen_text", "app", "Copy text from the screen – drag a box around it (also anywhere in Windows, "
                                "see Settings → General)", ["Ctrl+Alt+T"], True),
-    ("app.page1", "app", "Go to Downloads", ["Ctrl+1"], True),
-    ("app.page2", "app", "Go to Link Grabber", ["Ctrl+2"], True),
-    ("app.page3", "app", "Go to Video & Audio", ["Ctrl+3"], True),
-    ("app.page4", "app", "Go to Images", ["Ctrl+4"], True),
-    ("app.page5", "app", "Go to PDF Tools", ["Ctrl+5"], True),
-    ("app.page6", "app", "Go to Screen Recorder", ["Ctrl+6"], True),
-    ("app.page7", "app", "Go to Player", ["Ctrl+7"], True),
-    ("app.page8", "app", "Go to Library & Reader", ["Ctrl+8"], True),
+    ("app.menu", "app", "Hide or show the side menu (hidden: point at the window's left edge)", ["Ctrl+\\"], True),
+    *((a, "app", label, [f"Ctrl+{n}"], True) for n, (_p, a, label) in enumerate(PAGES, 1)),
     ("downloads.remove", "downloads", "Remove the selected downloads", ["Del"], False),
     ("downloads.search", "downloads", "Search the list", ["Ctrl+F"], True),
     ("downloads.open", "downloads", "Open the selected download (finished: the file; else start / pause)",
@@ -96,6 +108,9 @@ ACTIONS: list[tuple[str, str, str, list[str], bool]] = [
     ("pdf.nudge", "pdf", "Move what is selected by 1 point (Shift: 10 points)", ["Left", "Right", "Up", "Down"],
      False),
     ("pdf.duplicate", "pdf", "Duplicate what is selected", ["Ctrl+D"], False),
+    ("pdf.group", "pdf", "Group the selected things: one click then selects them all (with nothing selected: go to a page)",
+     ["Ctrl+G"], False),
+    ("pdf.ungroup", "pdf", "Ungroup them", ["Ctrl+Shift+G"], False),
     ("pdf.copy_object", "pdf", "Copy what is selected (pictures, drawings, text boxes – also to another page)",
      ["Ctrl+C"], False),
     ("pdf.paste_object", "pdf", "Paste it on the page shown", ["Ctrl+V"], False),
@@ -122,6 +137,8 @@ ACTIONS: list[tuple[str, str, str, list[str], bool]] = [
     ("reader.first_last", "reader", "First / last page", ["Home", "End"], False),
     ("reader.focus", "reader", "Focus mode – only the page (Esc leaves it)", ["F11"], True),
     ("editor.play", "editor", "Play / pause", ["Space"], True),
+    ("editor.big_picture", "editor", "Big picture (again: the panels come back)", ["`"], True),      # 30 Dec 2026
+    ("editor.full_screen", "editor", "The picture on the whole screen (again or Esc: back)", ["Ctrl+`", "Ctrl+F"], True),    # 30 Dec 2026
     ("editor.undo", "editor", "Undo", ["Ctrl+Z"], True),
     ("editor.redo", "editor", "Redo", ["Ctrl+Y", "Ctrl+Shift+Z"], True),
     ("editor.save", "editor", "Save the project", ["Ctrl+S"], True),
@@ -150,6 +167,15 @@ ACTIONS: list[tuple[str, str, str, list[str], bool]] = [
     ("editor.trim_in", "editor", "Trim the clip's start to the playhead", ["("], True),
     ("editor.trim_out", "editor", "Trim the clip's end to the playhead", [")"], True),
     ("editor.select_all", "editor", "Select all clips", ["Ctrl+A"], True),
+    # Phase 137
+    ("editor.shuttle_back", "editor", "Play backwards (again: faster)", ["J"], True),
+    ("editor.shuttle_stop", "editor", "Stop", ["K"], True),
+    ("editor.shuttle_fwd", "editor", "Play forward (again: faster)", ["L"], True),
+    ("editor.marker", "editor", "Marker here (again: name it)", ["M"], True),
+    ("editor.marker_prev", "editor", "Previous marker", ["Ctrl+Left"], True),
+    ("editor.marker_next", "editor", "Next marker", ["Ctrl+Right"], True),
+    ("editor.tool_trim", "editor", "Trim tool", ["T"], True),
+    ("editor.paste_attributes", "editor", "Paste chosen settings of the copied clip", ["Ctrl+Shift+V"], True),
 ]
 LABELS = {a: label for a, _ar, label, _k, _c in ACTIONS}
 AREA_OF = {a: ar for a, ar, _l, _k, _c in ACTIONS}
@@ -167,7 +193,10 @@ MOUSE: list[tuple[str, str, str]] = [
                                                "Undo; the “2 open” button lists them"),
     ("pdf", "Another tool on the left", "it opens the PDF you are working on – unsaved changes are offered to be "
                                         "saved first; “Open here” opens a PDF a tool made, next to it"),
+    ("pdf", "[ and ]", "Erase area with a brush: a smaller / larger brush"),
     ("pdf", "Drag a box over an empty spot", "select everything inside it (on a scan: that area)"),
+    ("pdf", "Shift + drag a box", "the same, starting anywhere – also on a stamp, a picture or a border"),
+    ("pdf", "Shift + click", "one more thing to the selection, or one less"),
     ("pdf", "Drag a text box's frame or its top-left square", "move it; the bottom-right square makes it wider"),
     ("pages", "Drag a page", "move it; drop files onto the panel to insert them"),
     ("pages", "Double-click a page", "edit it"),
@@ -259,6 +288,37 @@ TIPS: dict[str, list[str]] = {
              "a signature that proves who signed and that nothing changed afterwards, use Sign digitally.",
              "Bookmarks, links & more: Add puts a bookmark on the page shown; the arrows order and nest them. Add a "
              "link, then drag a box on the page and type a web address or a page number."],
+    "images": [                                     # Phase 113: Images → Enhance
+        'Enhance (one photo, one click): open or drop a photo, press Enhance. Rangvo looks at it first and runs only '
+        'what it needs – faces that are soft are rebuilt (sharp faces and side views are left alone), noise is '
+        'reduced and detail added, an old print\'s scratches and peeled spots are repaired, colour and light are '
+        'corrected gently. A photo that is already sharp gets only colour and light. It all runs on this PC, on the '
+        'processor; a graphics card is never needed.',
+        'Enhance – Before | After: drag the white line; the mouse wheel zooms (F fits, 1 = actual pixels), dragging '
+        'moves the picture – both sides stay together. Strength and everything under Adjust change the result at once; '
+        'the AI isn\'t run again.',
+        'Enhance – Adjust: Colour & light, Faces, Repair damage, Detail & size (1× · 2× · 4× – as far as the photo '
+        'allows: 2× by default, 4× for small and old photos). A switch that is faded had nothing to do on this photo.',
+        'Enhance – old photos: damage is found by itself and shown in red while the brush is on. Mark damage (B) '
+        'adds areas, Unmark (or right-drag) takes them away, [ and ] change the brush size; Repair again fills the '
+        'marked areas and redoes the rest.',
+        'Enhance – honest limits: blur from a shaken camera or missed focus can\'t be fully undone (faces are '
+        'rebuilt, the rest is cleaned); a face that is tiny and very blurred is left alone rather than invented; '
+        'where damage covers an eye, the eye is re-imagined and may not look exactly like the person.',
+        'Enhance – Save never overwrites the original: "<name> enhanced.jpg" beside it (PNG stays PNG); the date and '
+        'camera details are kept. Times on a 4-core PC: a sharp portrait a few seconds, most photos ½–1½ minutes.',
+        'Enhance – the models (about 590 MB) are in Settings → Features & engines → Photo enhancer models.',
+        # Phase 114: Restore v2 – old prints
+        'Enhance – old prints (a phone photo or scan of a paper photo): Rangvo recognises a print by itself and '
+        'removes dust, white flakes and dark specks (eyes, nostrils, lips and hair are left alone), evens out '
+        'yellow-brown stains on black-and-white and sepia prints (their own tone stays), rebuilds one clearly damaged '
+        'eye from the other eye with the same gaze, and on faded colour prints sets the colours right from the '
+        'faces\' skin. Nothing is painted in outside the damage.',
+        'Enhance – Crop (C): a print photographed on a table or in an album sleeve is cut out and straightened. '
+        'Rangvo proposes the corners (or finds them by itself on Enhance); drag the four corners onto the print\'s '
+        'corners and press Crop again (or Enter) to use them – the photo is enhanced again for the new crop. Esc '
+        'leaves them as they were. Whole photo goes back to the uncut picture.',
+    ],
     "finder": ["“✓ Downloaded” – you got this file before (Open / Show in folder); “✓ In your download folder” – a file "
                "with its name is there already. The Status column shows each download as it runs."],
 }
@@ -267,7 +327,7 @@ TIPS: dict[str, list[str]] = {
 # quality … you can keep this messages somewhere else like in settings") – each in its page's part
 from .help_text import FROM_TOOLTIPS as _FROM_TIPS  # noqa: E402
 from .help_text import MORE_TIPS as _MORE  # noqa: E402
-for _more in (_MORE, _FROM_TIPS):
+for _more in (_MORE, _FROM_TIPS, *([{_TAB.NAV[1][0][0]: _TAB.TIPS + _TAB.TOOLTIPS}] if _TAB else [])):
     for _area, _tips in _more.items():
         TIPS.setdefault(_area, [])
         TIPS[_area] += [t for t in _tips if t not in TIPS[_area]]

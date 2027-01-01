@@ -12,16 +12,24 @@ from __future__ import annotations
 import dataclasses
 import html
 import json
+import logging
 import os
 import functools
 import re
 import sys
 import tempfile
-from dataclasses import dataclass
+import threading
+import zlib
+from dataclasses import dataclass, field
 
 import pymupdf as fitz
 
 from . import paths
+
+# Phase 128: what get_text("dict") / ("rawdict") reads when only the TEXT is wanted. PyMuPDF's default also hands over
+# every picture of the page, packed again as a PNG – 0.7 s for one full-page picture, 2.5 s for three, on EVERY call
+# (the owner's freezes.log of 21 Dec 2026: 2.6–3.2 s for each click in a PDF, always at this place).
+TEXT_ONLY = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
 
 
 # ================================================================== fonts
@@ -63,6 +71,29 @@ ALIASES = {  # PDF standard fonts / common names -> families usually installed
 }
 SERIF, SANS, MONO = ["timesnewroman", "liberationserif", "dejavuserif"], \
     ["arial", "segoeui", "liberationsans", "dejavusans"], ["couriernew", "consolas", "liberationmono", "dejavusansmono"]
+# Phase 140 (the owner's screen, 27 Dec: a PDF in Nimbus Sans was edited in Times New Roman): many files call a sans font
+# "serif", or say nothing. What the font is called counts first; the PDF's own flag only for a name that says nothing.
+_SANS_NAMES = ("sans", "nimbussan", "helvet", "heros", "arial", "arimo", "verdana", "tahoma", "trebuchet", "calibri", "carlito", "segoe",
+               "roboto", "poppins", "montserrat", "univers", "frutiger", "futura", "gothic", "grotesk",
+               "grotesque", "myriad", "swiss", "ubuntu", "raleway", "nunito", "aptos")
+_SERIF_NAMES = ("times", "tinos", "termes", "romno9", "nimbusroman", "georgia", "gelasio", "garamond", "cambria", "caladea",
+                "palatino", "pagella", "bookman", "bonum", "schoolbook", "schola", "minion", "baskerville", "caslon", "didot",
+                "bodoni", "merriweather", "playfair", "serif")
+_MONO_NAMES = ("mono", "nimbusmon", "courier", "cousine", "consolas", "cursor", "typewriter", "menlo", "inconsolata")
+
+
+def font_kind(pdf_font: str, serif: bool = False, mono: bool = False) -> str:
+    """"sans", "serif" or "mono" – by the font's name, else by what the PDF says."""
+    n = re.sub(r"[^a-z0-9]", "", re.sub(r"^[A-Z]{6}\+", "", pdf_font or "").lower())
+    if any(w in n.replace("monotype", "") for w in _MONO_NAMES):
+        return "mono"
+    if n.startswith(("inter", "lato")) or any(w in n for w in _SANS_NAMES):
+        return "sans"
+    if any(w in n for w in _SERIF_NAMES):
+        return "serif"
+    return "mono" if mono else "serif" if serif else "sans"
+
+
 _index: dict | None = None
 FONT_INDEX_VERSION = 4      # Phase 109.4: 3 -> 4 – an index built by the old code is built again once
 
@@ -107,19 +138,28 @@ def _style_bits(t) -> str | None:
     return _style(bold, italic)
 
 
+_font_lock = threading.Lock()
+
+
 def font_index() -> dict:
     """{normalised family: {"name": display name, "regular"/"bold"/"italic"/"bolditalic": path}} –
-    built once from the installed fonts and cached."""
-    global _index
+    built once from the installed fonts and cached. (Phase 131: also built ahead by idle_work's thread – one builds,
+    the others wait for it.)"""
     if _index is not None:
         return _index
+    with _font_lock:
+        return _index if _index is not None else _build_font_index()
+
+
+def _build_font_index() -> dict:
+    global _index
     cache = paths.data_dir() / "font_index.json"
     dirs = [d for d in font_dirs() if d and os.path.isdir(d)]
     stamp = [(d, int(os.path.getmtime(d))) for d in dirs]
     global _ps_index
     try:
         data = json.loads(cache.read_text(encoding="utf-8"))
-        if data.get("stamp") == stamp and data.get("v") == FONT_INDEX_VERSION:
+        if data.get("stamp") == stamp and data.get("v") == FONT_INDEX_VERSION and data.get("narrow"):     # (Phase 133A)
             _index, _ps_index = data["fonts"], data.get("ps", {})
             return _index
     except Exception:  # noqa: BLE001
@@ -143,6 +183,9 @@ def font_index() -> dict:
                         names = {i: _name_text(t["name"], i) for i in (1, 2, 6, 16, 17)}
                         fam = names.get(16) or names.get(1) or fam
                         sub = names.get(17) or names.get(2) or ""
+                        if names.get(1) and names.get(1) != fam and re.search(r"narrow|cond|compress", sub, re.I):
+                            # (Phase 133A: Windows' Arial Narrow calls itself "Arial", cut "Narrow" – it was left out)
+                            fam, sub = names[1], names.get(2) or "Regular"
                         if not sub:
                             bits = _style_bits(t)
                         if names.get(6):
@@ -160,7 +203,7 @@ def font_index() -> dict:
                 e = fonts.setdefault(_norm(fam), {"name": fam})
                 e.setdefault(style, p)
     try:
-        cache.write_text(json.dumps({"v": FONT_INDEX_VERSION, "stamp": stamp, "fonts": fonts, "ps": ps}),
+        cache.write_text(json.dumps({"v": FONT_INDEX_VERSION, "narrow": 1, "stamp": stamp, "fonts": fonts, "ps": ps}),
                          encoding="utf-8")
     except OSError:
         pass
@@ -228,14 +271,15 @@ def match_font(pdf_font: str, bold: bool = False, italic: bool = False, serif: b
     want = _norm(family) if family else _norm(pdf_font)
     style = _style(bold, italic)
     cands = [want] + ALIASES.get(want, [])
+    kind = font_kind(family or pdf_font, serif, mono)
     if not family:
-        cands += MONO if mono else SERIF if serif else SANS
+        cands += {"mono": MONO, "serif": SERIF}.get(kind, SANS)
     for c in cands:
         e = idx.get(c)
         if e and (e.get(style) or e.get("regular")):
             # "exact" only when the bold / italic cut itself is installed (otherwise the look differs)
             return FontChoice(e["name"], e.get(style) or e["regular"], exact=(c == want and bool(e.get(style))))
-    return FontChoice("Helvetica" if not (serif or mono) else "Times" if serif else "Courier")
+    return FontChoice({"mono": "Courier", "serif": "Times"}.get(kind, "Helvetica"))
 
 
 # ================================================================== model
@@ -264,10 +308,15 @@ class TextBlock:
     slant: float = 0.0                # Phase 103: a line at any other angle (degrees, counter-clockwise): its
     origin: tuple = ()                #  first letter's starting point, and each letter's box (only these go)
     chars: tuple = ()
+    curve: bool = False               # Phase 133A: a scan's text on a curve or a slant (scan_curve)
+    unsure: bool = False              # … that couldn't be read reliably: its text is empty until you type it
 
     @property
     def box(self) -> fitz.Rect:
         """What the user sees selected: the frame, and never smaller than the text itself."""
+        f, r = self.frame, self.rect
+        if f and f[0] < f[2] and f[1] < f[3] and r[0] < r[2] and r[1] < r[3]:       # (Phase 128: plain numbers – a
+            return fitz.Rect(min(f[0], r[0]), min(f[1], r[1]), max(f[2], r[2]), max(f[3], r[3]))   # full table asks
         return fitz.Rect(self.frame) | fitz.Rect(self.rect) if self.frame else fitz.Rect(self.rect)
 
 
@@ -279,6 +328,11 @@ class ImageItem:
     width: int
     height: int
     inline: int = -1            # inline pictures: their number among the page's inline pictures
+    name: str = field(default="", compare=False)      # 30 Dec 2026: what it was called in the scan it was lifted from
+    path: tuple = field(default=(), compare=False)    # 31 Dec 2026 (page_tree): the groups it lies in,
+    part: str = field(default="", compare=False)      # what it was in the scan,
+    locked: bool = field(default=False, compare=False)
+    hidden: bool = field(default=False, compare=False)
 
 
 def _hex(c: int) -> str:
@@ -286,19 +340,20 @@ def _hex(c: int) -> str:
 
 
 def _rules(doc: fitz.Document, pno: int) -> tuple[list, list]:
-    """Horizontal and vertical lines drawn on the page (table borders), cached per page."""
-    cache = getattr(doc, "_udp_rules", None)
-    if cache is None:
-        cache = {}
-        try:
-            doc._udp_rules = cache
-        except AttributeError:
-            pass
-    if pno in cache:
-        return cache[pno]
+    """Horizontal and vertical lines drawn on the page (table borders). (Phase 128: kept until the page changes – it
+    was kept for good, so a border you had deleted still split the text.)"""
+    return memo(doc, "rules", pno, lambda: _find_rules(doc, pno))
+
+
+def drawings_of(doc: fitz.Document, pno: int) -> list[dict]:
+    """page.get_drawings(), once per page as it is now (0.4 s on a page with 15,000 paths)."""
+    return memo(doc, "drawings", pno, lambda: doc[pno].get_drawings())
+
+
+def _find_rules(doc: fitz.Document, pno: int) -> tuple[list, list]:
     hs, vs = [], []
     try:
-        drawings = doc[pno].get_drawings()
+        drawings = drawings_of(doc, pno)
     except Exception:  # noqa: BLE001
         drawings = []
     area = abs(doc[pno].rect.get_area()) or 1.0
@@ -324,7 +379,6 @@ def _rules(doc: fitz.Document, pno: int) -> tuple[list, list]:
                         continue        # (Phase 97: a white box, a page-sized card or shadow – no border to see)
                     hs += [(r.x0, r.y0, r.x1), (r.x0, r.y1, r.x1)]
                     vs += [(r.x0, r.y0, r.y1), (r.x1, r.y0, r.y1)]
-    cache[pno] = (hs, vs)
     return hs, vs
 
 
@@ -347,7 +401,7 @@ def _rule_between(y_top: float, y_bottom: float, x0: float, x1: float, rules) ->
 def _segments(page: fitz.Page, rules=None) -> list[dict]:
     """Every line of text, split where a big gap separates columns (cells of one table row)."""
     out = []
-    for bi, b in enumerate(page.get_text("dict")["blocks"]):
+    for bi, b in enumerate(page.get_text("dict", flags=TEXT_ONLY)["blocks"]):
         if b.get("type") != 0:
             continue
         for ln in b["lines"]:
@@ -392,9 +446,21 @@ def _raised_homes(segs: list[dict]) -> dict:
     the line's by 8–65 % of the size, and right beside it (at most 0.6 × the size away). Returns {id(piece):
     the line's baseline}."""
     out: dict = {}
+    # Phase 128: only pieces at the same height are compared (it was every pair of the page: 0.7 s on a full table)
+    strip = 24.0
+    strips: dict[int, list[int]] = {}
+    small = min((s["size"] for s in segs), default=0)
+    for i, m in enumerate(segs):
+        if small <= 0.85 * m["size"]:                            # (big enough to carry a raised piece at all)
+            for k in range(int(m["bbox"].y0 // strip), int(m["bbox"].y1 // strip) + 1):
+                strips.setdefault(k, []).append(i)
+    if not strips:
+        return out
     for g in segs:
         best = None
-        for m in segs:
+        near_ = sorted({i for k in range(int(g["bbox"].y0 // strip), int(g["bbox"].y1 // strip) + 1)
+                        for i in strips.get(k, ())})             # (in the page's order, as before)
+        for m in (segs[i] for i in near_):
             if m is g or g["size"] > 0.85 * m["size"]:
                 continue
             a, b = m["bbox"], g["bbox"]
@@ -473,7 +539,20 @@ def _pitches(segs: list) -> dict:
 
 def text_blocks(doc: fitz.Document, pno: int) -> list[TextBlock]:
     """The editable pieces of text on a page: paragraphs (lines stacked under each other) and single
-    lines – each table cell on its own, even when the PDF stores a whole table row as one block."""
+    lines – each table cell on its own, even when the PDF stores a whole table row as one block. (Phase 128: read once,
+    kept until the page changes.)"""
+    return list(memo(doc, "text", pno, lambda: _outside_tables(doc, pno, _find_text_blocks(doc, pno))))
+
+
+def _outside_tables(doc, pno: int, things: list) -> list:
+    """Phase 143: the letters and lines of an editable table belong to it (page_table)."""
+    from . import page_table
+    if not page_table.tables(doc, pno):
+        return things
+    return [t for t in things if not page_table.over(doc, pno, t.rect)]
+
+
+def _find_text_blocks(doc: fitz.Document, pno: int) -> list[TextBlock]:
     page = doc[pno]
     rules = _rules(doc, pno)
     units: list[list[dict]] = []
@@ -490,7 +569,7 @@ def text_blocks(doc: fitz.Document, pno: int) -> list[TextBlock]:
         for q in (pno - 1, pno + 1, pno - 2, pno + 2):
             if 0 <= q < doc.page_count:
                 try:
-                    near = _pitches(list(_segments(doc[q], None)))
+                    near = memo(doc, "pitches", q, lambda q=q: _pitches(list(_segments(doc[q], None))))
                 except Exception:  # noqa: BLE001
                     near = {}
                 ratios = sorted(v / k for k, v in near.items() if k)
@@ -611,7 +690,7 @@ def text_blocks(doc: fitz.Document, pno: int) -> list[TextBlock]:
     from . import scan_edit
     scanned = scan_edit.load(doc, pno)
     if scanned:                           # text typed into a recognised line belongs to that line
-        boxes = [fitz.Rect(ln["rect"]) * page.derotation_matrix for ln in scanned]
+        boxes = [fitz.Rect(ln["rect"]) * page.derotation_matrix for ln in scanned if not ln.get("path")]
         for bx in boxes:
             bx.normalize()
         out = [b for b in out if not any((fitz.Rect(b.rect) & bx).get_area() > 0.6 * fitz.Rect(b.rect).get_area()
@@ -661,7 +740,7 @@ def _slanted_block(page: fitz.Page, pno: int, u: list, main: dict) -> "TextBlock
     dx, dy = u[0]["dir"]
     deg = round(math.degrees(math.atan2(-dy, dx)), 2)
     spans = [s for sg in u for s in sg["spans"] if s["text"].strip()]
-    raw = page.get_text("rawdict", clip=fitz.Rect(u[0]["bbox"]) + (-1, -1, 1, 1))
+    raw = page.get_text("rawdict", clip=fitz.Rect(u[0]["bbox"]) + (-1, -1, 1, 1), flags=TEXT_ONLY)
     want = "".join("".join(s["text"].split()) for s in spans)
     chars = []
     for blk in raw.get("blocks", []):
@@ -704,7 +783,8 @@ def _replace_slanted(doc: fitz.Document, block: TextBlock, new_text: str, family
     by_commands = _cut_slanted(page, block)
     marks = []
     if not by_commands:
-        foreign = [tuple(c["bbox"]) for blk in page.get_text("rawdict", clip=own_box + (-20, -20, 20, 20))
+        foreign = [tuple(c["bbox"]) for blk in page.get_text("rawdict", clip=own_box + (-20, -20, 20, 20),
+                                                                     flags=TEXT_ONLY)
                    .get("blocks", []) for ln in blk.get("lines", []) for sp in ln.get("spans", [])
                    for c in sp["chars"] if c["c"].strip() and not any(_close_box(c["bbox"], b)
                                                                        for _c, b, _o in block.chars)]
@@ -841,7 +921,7 @@ def page_key(page: fitz.Page) -> bytes:
     h = hashlib.blake2b(digest_size=16)
     try:
         h.update(str(getattr(doc, "_udp_gen", 0)).encode())       # (bumped when pixels are changed in place)
-        h.update(doc.xref_object(page.xref, compressed=True).encode())
+        h.update(re.sub(r"/RangvoTree\s*\d+ 0 R", "", doc.xref_object(page.xref, compressed=True)).encode())
         for c in page.get_contents():
             h.update(doc.xref_stream_raw(c) or b"")
         for img in page.get_images(full=True):
@@ -849,6 +929,56 @@ def page_key(page: fitz.Page) -> bytes:
     except Exception:  # noqa: BLE001
         h.update(repr(id(page)).encode() + os.urandom(4))
     return h.digest()
+
+
+def content_key(page: fitz.Page) -> bytes:
+    """Phase 128: page_key and everything else the page's things can come from – shared resources, the groups (form
+    XObjects) it shows, its comments and form fields with how they look. Two pages with the same key hold the same
+    things, so what was found on the page is still true."""
+    import hashlib
+    doc = page.parent
+    h = hashlib.blake2b(page_key(page), digest_size=16)
+    try:
+        res = doc.xref_get_key(page.xref, "Resources")
+        if res[0] == "xref":
+            h.update(doc.xref_object(int(res[1].split()[0]), compressed=True).encode())
+        for x in page.get_xobjects():
+            h.update(doc.xref_object(x[0], compressed=True).encode())
+            h.update(doc.xref_stream_raw(x[0]) or b"")
+        for x, *_ in page.annot_xrefs():
+            h.update(doc.xref_object(x, compressed=True).encode())
+            look = doc.xref_get_key(x, "AP/N")
+            if look[0] == "xref":
+                h.update(doc.xref_stream_raw(int(look[1].split()[0])) or b"")
+    except Exception:  # noqa: BLE001  (unreadable: never taken from the cache)
+        h.update(os.urandom(8))
+    return h.digest()
+
+
+MEMO_PAGES = 24                 # pages whose things are kept per PDF (the ones looked at last)
+
+
+def memo(doc: fitz.Document, what: str, pno: int, find):
+    """Phase 128: `find()` – what is on page `pno` – done once and kept until the page changes. The editor asks for the
+    same things many times a second (each mouse move, click, the list, the status bar); a page was read again from the
+    start each time. The answer is shared: callers that change the list take a copy."""
+    kept = getattr(doc, "_udp_memo", None)
+    if kept is None:
+        kept = {}
+        try:
+            doc._udp_memo = kept
+        except AttributeError:
+            pass
+    key = content_key(doc[pno])
+    page = kept.pop(pno, None)
+    if page is None or page[0] != key:
+        page = (key, {})
+    kept[pno] = page                                  # (the newest at the end)
+    while len(kept) > MEMO_PAGES:
+        kept.pop(next(iter(kept)))
+    if what not in page[1]:
+        page[1][what] = find()
+    return page[1][what]
 
 
 def bump(doc) -> None:
@@ -911,9 +1041,10 @@ def image_infos(doc: fitz.Document, pno: int) -> list[dict]:
     return infos
 
 
-def images(doc: fitz.Document, pno: int) -> list[ImageItem]:
+def images(doc: fitz.Document, pno: int, with_hidden: bool = False) -> list[ImageItem]:
     """Every picture on the page, in the order they are drawn – also inline pictures (Phase 68: before, a
-    picture without an object number of its own was skipped, so it couldn't be selected)."""
+    picture without an object number of its own was skipped, so it couldn't be selected). What was hidden in the list
+    (31 Dec 2026) is left out."""
     out = []
     k = 0
     for info in image_infos(doc, pno):
@@ -923,28 +1054,61 @@ def images(doc: fitz.Document, pno: int) -> list[ImageItem]:
         if info.get("width", 2) <= 1 and info.get("height", 2) <= 1:
             continue                       # Phase 94: the see-through 1 × 1 left where a picture was deleted
         if info.get("xref"):
-            out.append(ImageItem(pno, tuple(bbox), info["xref"], info["width"], info["height"]))
+            it = picture_item(doc, pno, tuple(bbox), info["xref"], info["width"], info["height"])
+            if with_hidden or not it.hidden:
+                out.append(it)
         else:
             out.append(ImageItem(pno, tuple(bbox), 0, info.get("width", 0), info.get("height", 0), k))
             k += 1
     return out
 
 
+def picture_item(doc: fitz.Document, pno: int, rect: tuple, xref: int, width: int, height: int) -> ImageItem:
+    """A picture with what is written at it: its name, its groups (31 Dec 2026: page_tree)."""
+    import json
+    got = {k: doc.xref_get_key(xref, k) for k in ("RangvoName", "RangvoPath", "RangvoPart", "RangvoLock")}
+    it = ImageItem(pno, rect, xref, width, height, name=got["RangvoName"][1] if got["RangvoName"][0] == "string" else "")
+    try:
+        it.path = tuple(json.loads(got["RangvoPath"][1])) if got["RangvoPath"][0] == "string" else ()
+    except ValueError:
+        it.path = ()
+    it.part = got["RangvoPart"][1] if got["RangvoPart"][0] == "string" else ""
+    it.locked = got["RangvoLock"][1] == "true"
+    it.hidden = doc.xref_get_key(xref, "RangvoMask")[0] != "null"
+    return it
+
+
 def hit(doc: fitz.Document, pno: int, x: float, y: float):
     """The text block or object at a point (text wins when it sits on a picture; Phase 68: of the objects, the
     smallest one there – a logo on a coloured box, a photo inside a scan, a drawing – see page_objects)."""
-    blocks = text_blocks(doc, pno)
+    blocks = [b for b in text_blocks(doc, pno) if not b.curve]
     for b in blocks:                       # on the text itself
         if fitz.Rect(b.rect).contains(fitz.Point(x, y)):
             return b
     from . import page_objects
     obj = page_objects.hit(doc, pno, x, y)
+    # Phase 133A: a text on a curve – when no stamp or seal is there it is what a click means (else the stamp is, and a
+    # double-click opens the text on it: hit_curve)
+    base = page_objects.scan_base(doc, pno)
+    if obj is None or isinstance(obj, page_objects.ScanPaper) or isinstance(obj, ImageItem) and base is not None and \
+            obj.xref == base[0].get("xref"):
+        b = hit_curve(doc, pno, x, y)
+        if b is not None:
+            return b
     if isinstance(obj, page_objects.ShapeItem) and obj.kind == "line":
         return obj                         # Phase 94: right on a line (under a heading, a table border): the line
     for b in blocks:                       # in its frame (the rest of a table cell)
         if b.box.contains(fitz.Point(x, y)):
             return b
     return obj
+
+
+def hit_curve(doc: fitz.Document, pno: int, x: float, y: float):
+    """The curved or slanted text of a scan at a point (None: no letters there)."""
+    from . import scan_edit
+    d = fitz.Point(x, y) * doc[pno].rotation_matrix
+    got = scan_edit.curve_at(doc, pno, d.x, d.y)
+    return next((b for b in text_blocks(doc, pno) if b.curve and b.scan == got), None) if got else None
 
 
 # ================================================================== fonts inside the PDF
@@ -1300,7 +1464,7 @@ def _no_latin_ligatures(buf: bytes) -> bytes:
 
 
 def _first_baseline(page: fitz.Page, clip: fitz.Rect | None = None) -> float | None:
-    for b in page.get_text("dict", clip=clip)["blocks"]:
+    for b in page.get_text("dict", clip=clip, flags=TEXT_ONLY)["blocks"]:
         for ln in b.get("lines", []):
             for sp in ln["spans"]:
                 if sp["text"].strip():
@@ -1993,7 +2157,7 @@ def _wipe(page: fitz.Page, block: TextBlock, bands: list | None = None) -> None:
 def _words_on_lines(page: fitz.Page, clip: fitz.Rect) -> list:
     """The words in `clip` with the baseline each sits on and their size: (x0, y0, x1, y1, text, baseline, size)."""
     out = []
-    raw = page.get_text("rawdict", clip=clip)
+    raw = page.get_text("rawdict", clip=clip, flags=TEXT_ONLY)
     for blk in raw.get("blocks", []):
         for ln in blk.get("lines", []):
             for sp in ln.get("spans", []):
@@ -2018,7 +2182,7 @@ def _own_chars(page: fitz.Page, block: TextBlock) -> list:
     if block.angle != 0 or not block.spans:
         return out
     area = fitz.Rect(block.rect) + (-2, -2, 2, 2)
-    raw = page.get_text("rawdict", clip=area)
+    raw = page.get_text("rawdict", clip=area, flags=TEXT_ONLY)
     runs = [(x, x1, base, size, t) for line in block.spans for (t, _f, size, _c, _fl, x, base, x1) in line]
     for blk in raw.get("blocks", []):
         for ln in blk.get("lines", []):
@@ -2047,7 +2211,7 @@ def _letter_marks(page: fitz.Page, block: TextBlock) -> list:
     mine = {(round(c["bbox"][0], 2), round(c["bbox"][1], 2), c["c"]) for c in own}
     area = fitz.Rect(block.rect) + (-20, -20, 20, 20)
     foreign = []
-    for blk in page.get_text("rawdict", clip=area).get("blocks", []):
+    for blk in page.get_text("rawdict", clip=area, flags=TEXT_ONLY).get("blocks", []):
         for ln in blk.get("lines", []):
             for sp in ln.get("spans", []):
                 for c in sp.get("chars", []):
@@ -2119,6 +2283,13 @@ def find_replace_steps(doc: fitz.Document, find: str, replace: str, match_case: 
             # (quick: the words aren't on this page at all – a scan's recognised lines are always looked at)
             yield pno, count, problems
             continue
+        from . import page_table
+        for item in page_table.tables(doc, pno):     # (Phase 143: the words in an editable table)
+            m = page_table.model(doc, item)
+            n = page_table.replace_words(m, find, replace, match_case)
+            if n:
+                page_table.update(doc, item, m)
+                count += n
         for block in text_blocks(doc, pno):          # editing one block never moves the others
             matches = list(pat.finditer(block.text))
             cur = block
@@ -2271,6 +2442,7 @@ def _remove_one(doc: fitz.Document, item: ImageItem) -> None:
         found = ps.match([p for p in content.pictures if p.xref == item.xref], [item.rect])
         if found:
             ps.change(page, content, drop=found)
+            _drop_unused(doc, item.page, item.xref)
             return
     if _placements(doc, item.xref) == 1:
         page.delete_image(item.xref)
@@ -2286,19 +2458,181 @@ def _remove_one(doc: fitz.Document, item: ImageItem) -> None:
                           text=fitz.PDF_REDACT_TEXT_NONE)
 
 
+class _Spot:
+    """30 Dec 2026: where in the pile a picture lies, so that what takes its place lies there, too. A turned, cut or brightened
+    picture was placed anew on top of everything: a seal that was turned a little hid the lion that lay on it."""
+
+    def __init__(self, doc: fitz.Document, item: ImageItem):
+        from . import pdf_stream as ps
+        self.doc, self.item, self.at = doc, item, None
+        self.keep = marks_of(doc, item.xref)
+        content = ps.read(doc[item.page], clean=True) if item.inline < 0 and item.xref else None
+        found = ps.match([p for p in content.pictures if p.xref == item.xref], [item.rect]) if content is not None else None
+        if found and content.xref and not found[0].clipped and len(found[0].ctm) == 6:
+            m = fitz.Matrix(*found[0].ctm)
+            if abs(m.a * m.d - m.b * m.c) > 1e-9:
+                self.at = content, found[0], ~m
+
+    def fill(self, put) -> int:
+        """Take the picture out and put another one there: `put()` places it on the page and returns its number (or None)."""
+        from . import pdf_stream as ps
+        doc, item, page = self.doc, self.item, self.doc[self.item.page]
+        if self.at is None:
+            _remove_one(doc, item)
+            xref = put()
+        else:
+            content, was, back = self.at
+            before = list(page.get_contents())
+            xref = put()
+            after = page.get_contents()
+            new = [x for x in after if x not in before]
+            if len(new) == 1 and after[-1] == new[0] and doc.xref_stream(content.xref) == content.data:
+                show = b"q " + b" ".join(ps.fine(v) for v in back) + b" cm " + (doc.xref_stream(new[0]) or b"").strip() + b" Q"
+                doc.update_stream(content.xref, ps._splice(content.data, [(was.start, was.end, show)]))
+                doc.update_stream(new[0], b" ")
+                _drop_unused(doc, item.page, item.xref)
+            else:                                        # (not laid out as expected: on top, as before)
+                _remove_one(doc, item)
+        put_marks(doc, xref, self.keep)
+        return xref
+
+
+def insert_see_through(page: fitz.Page, rect, img) -> int:
+    """A PIL picture with see-through parts put on the page, its colours and its see-through layer apart. The hidden pixels get
+    the colour of the visible ones beside them: they were black, and that black stood as a dotted line round a turned seal."""
+    from io import BytesIO
+
+    from PIL import Image, ImageFilter
+    img = img.convert("RGBA")
+    a = img.getchannel("A")
+    if a.getextrema()[0] == 255:
+        buf = BytesIO()
+        img.convert("RGB").save(buf, "PNG")
+        return page.insert_image(fitz.Rect(rect), stream=buf.getvalue(), keep_proportion=False)
+    seen = a.point(lambda v: 255 if v else 0)
+    base = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 0)), seen).convert("RGBa")
+    near = base.filter(ImageFilter.BoxBlur(3)).convert("RGBA").convert("RGB")       # (the mean of the visible pixels near by)
+    rgb = Image.composite(img.convert("RGB"), near, seen)
+    out = []
+    for part in (rgb, a):
+        buf = BytesIO()
+        part.info.pop("icc_profile", None)               # (a colour profile on the see-through layer: MuPDF complains)
+        part.save(buf, "PNG", compress_level=3)
+        out.append(buf.getvalue())
+    return page.insert_image(fitz.Rect(rect), stream=out[0], mask=out[1], keep_proportion=False)
+
+
+MARKS = ("RangvoName", "RangvoPath", "RangvoPart", "RangvoLock")
+
+
+def marks_of(doc: fitz.Document, xref: int) -> list:
+    """What stands at a picture for the tree (page_tree): its name, its groups, what it was in the scan, its lock."""
+    return [(k, doc.xref_get_key(xref, k)) for k in MARKS] if xref else []
+
+
+def put_marks(doc: fitz.Document, xref: int, marks: list) -> None:
+    for k, (kind, v) in marks if xref else ():
+        if kind == "string":
+            doc.xref_set_key(xref, k, fitz.get_pdf_str(v))
+        elif kind == "bool":
+            doc.xref_set_key(xref, k, v)
+
+
+def lift_over(doc: fitz.Document, pno: int, base: int, xref: int) -> bool:
+    """Picture `xref`, which lies under picture `base` (a scan) or anywhere over it, comes to lie right above it."""
+    from . import pdf_stream as ps
+    content = ps.read(doc[pno], clean=True)
+    if content is None or not content.xref:
+        return False
+    low = next((p for p in content.pictures if p.xref == base), None)
+    mine = next((p for p in content.pictures if p.xref == xref), None)
+    if low is None or mine is None or low.clipped or len(low.ctm) != 6:
+        return False
+    if mine.start > low.start:                               # (31 Dec 2026: from higher up)
+        if mine.clipped or len(mine.ctm) != 6:
+            return False
+    # (31 Dec 2026: reckoned with all places – MuPDF's own matrices are rounded, and a ribbon came to lie a pixel off)
+    under, at = tuple(low.ctm), low.end
+    head = re.search(rb"q\s+((?:[-+.\d]+\s+){6})cm\s+$", content.data[max(0, low.start - 240):low.start])
+    tail = re.match(rb"\s*Q", content.data[low.end:low.end + 12])
+    if head and tail:                                        # (beside its block, not inside it: no matrix on top of a matrix)
+        w = [float(v) for v in head.group(1).split()]
+        det = w[0] * w[3] - w[1] * w[2]
+        if abs(det) > 1e-9:
+            back = (w[3] / det, -w[1] / det, -w[2] / det, w[0] / det, (w[2] * w[5] - w[3] * w[4]) / det, (w[1] * w[4] - w[0] * w[5]) / det)
+            under = tuple(round(v, 9) for v in ps._mul(back, under))
+            at = low.end + tail.end()
+    a, b, c, d, e, f = under
+    det = a * d - b * c
+    if abs(det) < 1e-9:
+        return False
+    m = ps._mul(tuple(mine.ctm), (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det))
+    show = b" q " + b" ".join(ps.fine(v) for v in m) + b" cm " + content.data[mine.start:mine.end] + b" Q "
+    doc.update_stream(content.xref, ps._splice(content.data, [(mine.start, mine.end, b""), (at, at, show)]))
+    return True
+
+
+def _drop_unused(doc: fitz.Document, pno: int, xref: int) -> None:
+    """Phase 143: a picture taken off the page also leaves the page's list of pictures. It wasn't shown any more, but the
+    list still named it, so the whole photo stayed hidden in the saved PDF – a person who sends the file wouldn't know."""
+    page = doc[pno]
+    typ, val = doc.xref_get_key(page.xref, "Resources")
+    if typ == "xref":
+        res, path = int(val.split()[0]), ""
+        if any(p != pno and doc.xref_get_key(doc.page_xref(p), "Resources")[1] == val for p in range(doc.page_count)):
+            return                                       # (one list for several pages: another one may show it)
+    elif typ == "dict":
+        res, path = page.xref, "Resources/"
+    else:
+        return                                           # (inherited from the whole document)
+    typ, val = doc.xref_get_key(res, path + "XObject")
+    if typ == "xref":
+        res, path = int(val.split()[0]), ""
+        names = doc.xref_get_keys(res)
+    elif typ == "dict":
+        path += "XObject/"
+        names = re.findall(r"/([^\s/<>\[\]()]+)\s+\d+\s+0\s+R", val)
+    else:
+        return
+    shown = page.read_contents()
+    for name in names:
+        if doc.xref_get_key(res, path + name)[1] == f"{xref} 0 R" and \
+                not re.search(rb"/" + re.escape(name.encode("latin-1", "ignore")) + rb"\s+Do\b", shown):
+            doc.xref_set_key(res, path + name, "null")
+
+
+def name_picture(doc: fitz.Document, xref: int, name: str) -> None:
+    """A thing lifted out of a scan keeps its name in the list, also in the saved file (the owner, 30 Dec: "Stamp" became
+    "Picture 177 × 201")."""
+    if xref and name:
+        doc.xref_set_key(xref, "RangvoName", fitz.get_pdf_str(name))
+
+
 def move_image(doc: fitz.Document, item: ImageItem, new_rect: tuple) -> None:
-    """Move and/or resize a picture."""
+    """Move and/or resize a picture. 30 Dec 2026: it keeps its place in the pile (what lay over it still does, a group keeps
+    its look) and its own pixels – as in Acrobat, PowerPoint and Canva. Only where that can't be done it is placed anew."""
     page = doc[item.page]
+    if item.inline < 0 and item.xref:
+        from . import pdf_stream as ps
+        content = ps.read(page, clean=True)
+        found = ps.match([p for p in content.pictures if p.xref == item.xref], [item.rect]) if content is not None else None
+        if found and ps.place(page, content, found[0], new_rect):
+            return
     data = image_bytes(doc, item)
-    _remove_one(doc, item)
-    page.insert_image(fitz.Rect(new_rect), stream=data, keep_proportion=False)
+    keep = [(k, doc.xref_get_key(item.xref, k)) for k in ("RangvoFrom", "RangvoTurn")] if item.xref else []
+    xref = _Spot(doc, item).fill(lambda: page.insert_image(fitz.Rect(new_rect), stream=data, keep_proportion=False))
+    for k, (kind, v) in keep:                            # Phase 133A: a turned picture still knows what it was turned from
+        if kind != "null":
+            doc.xref_set_key(xref, k, v)
 
 
 def replace_image(doc: fitz.Document, item: ImageItem, new_path: str, keep_aspect: bool = True) -> None:
     """Swap a picture for another one in the same place (fitted inside the old frame)."""
     pic = prepare_picture(new_path)
-    _remove_one(doc, item)
-    place_picture(doc, item.page, item.rect, pic, keep_proportion=keep_aspect)
+
+    def put():
+        place_picture(doc, item.page, item.rect, pic, keep_proportion=keep_aspect)
+    _Spot(doc, item).fill(put)
 
 
 def delete_image(doc: fitz.Document, item: ImageItem) -> None:
@@ -2417,9 +2751,8 @@ def adjust_picture(doc: fitz.Document, item: "ImageItem", brightness: float = 1.
     im.save(buf, "PNG")
     r = fitz.Rect(item.rect)
     page = doc[item.page]
-    _remove_one(doc, item)
     pic = _picture_from_png(buf.getvalue())
-    place_picture(doc, item.page, r, pic, keep_proportion=False)
+    _Spot(doc, item).fill(lambda: place_picture(doc, item.page, r, pic, keep_proportion=False) and 0)
     if border > 0:
         page.draw_rect(r + (border / 2, border / 2, -border / 2, -border / 2), color=border_rgb, width=border)
 
@@ -2439,6 +2772,48 @@ def _picture_from_png(png: bytes) -> Picture:
 
 
 # ================================================================== undo
+SHRINK_OVER = 4_000_000                      # Phase 140b: only undo steps bigger than this are packed
+
+
+def file_bytes(doc: fitz.Document, encryption: int = fitz.PDF_ENCRYPT_NONE) -> bytes:
+    """Phase 128: doc.tobytes(encryption=…), 4 × faster: MuPDF writes into its own memory. PyMuPDF hands every few bytes
+    to a Python file object – 700,000 calls for a 66 MB PDF, before every single change."""
+    try:
+        from pymupdf import mupdf
+        pdf = fitz._as_pdf_document(doc)
+        opts = mupdf.PdfWriteOptions()
+        opts.do_encrypt = encryption
+        opts.permissions = 4095
+        opts.do_preserve_metadata = 1
+        pdf.m_internal.resynth_required = 0
+        fitz.JM_embedded_clean(pdf)
+        fitz.JM_ensure_identity(pdf)
+        buf = mupdf.fz_new_buffer(1 << 20)
+        out = mupdf.FzOutput(buf)
+        mupdf.pdf_write_document(pdf, out, opts)
+        out.fz_close_output()
+        data = mupdf.fz_buffer_extract_copy(buf)
+        if data[:5] == b"%PDF-":
+            return data
+    except Exception:  # noqa: BLE001  (another PyMuPDF version: the ordinary way)
+        pass
+    return doc.tobytes(encryption=encryption)
+
+
+class _Small(bytes):
+    """An older undo step, packed (Phase 140b)."""
+
+
+def _shrink(data: bytes) -> bytes:
+    """Phase 140b: an undo step with unpacked pictures (26 MB for one A4 photo) packed – or itself, if that saves little."""
+    n = len(data)
+    parts = [data[int(n * k):int(n * k) + 200_000] for k in (0.1, 0.35, 0.6, 0.85)]
+    if sum(len(zlib.compress(p, 1)) for p in parts) > 0.8 * sum(map(len, parts)):
+        return data
+    from .scan_edit import deflate
+    return _Small(deflate(data))
+
+
 class EditSession:
     """An open PDF (held in memory, so the file isn't locked) with undo for every change – text, pictures and
     pages (Phase 34). Undo keeps up to UNDO_STEPS snapshots, and only as many as fit in UNDO_BYTES (a 300 MB
@@ -2452,10 +2827,13 @@ class EditSession:
         self.is_pdf = os.path.splitext(path)[1].lower() == ".pdf"   # other files are never overwritten
         self.password = password
         self.doc = open_pdf(path, password, need="modify")
+        self.doc._udp_live = True            # Phase 140b: its pictures may lie unpacked (scan_edit.PLAIN_MAX)
         self._prot = getattr(self.doc, "_udp_protection", None)
         self._undo: list[bytes] = []
         self._redo: list[bytes] = []
         self._ready: bytes | None = None     # Phase 97: the copy of the file as it is now, made while you look
+        self._smaller: dict[int, tuple[bytes, bytes]] = {}     # Phase 140b: id → (undo step, the same packed)
+        self._shrinking = False
         self.dirty = False
         self._saved_dirty = False
         self._clean_at = 0                   # 106.1: how many undo steps the saved file is (-1: no longer reachable)
@@ -2465,7 +2843,7 @@ class EditSession:
 
     def _snapshot(self) -> bytes:
         # a plain doc.tobytes() would strip the encryption from the open document itself
-        return self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP) if self._prot else self.doc.tobytes()
+        return file_bytes(self.doc, fitz.PDF_ENCRYPT_KEEP if self._prot else fitz.PDF_ENCRYPT_NONE)
 
     def recovery_copy(self) -> bytes:
         """Phase 82: the PDF as it is now, for the recovery folder (a protected PDF keeps its password)."""
@@ -2485,8 +2863,37 @@ class EditSession:
         ready, self._ready = self._ready, None
         self._undo.append(ready if ready is not None else self._snapshot())
         self._redo.clear()
+        self._tidy()
         self._trim()
         self.dirty = True
+
+    def _tidy(self) -> None:
+        """Phase 140b: undo steps older than the last two are packed in a thread; put into the list here, by the window's
+        own thread – so nothing moves in the list while it is being used."""
+        for i, step in enumerate(self._undo):
+            done = self._smaller.get(id(step))
+            if done is not None and done[0] is step:
+                self._undo[i] = done[1]
+        old = [s for s in self._undo[:-2] if len(s) > SHRINK_OVER and not isinstance(s, _Small)
+               and id(s) not in self._smaller]
+        kept = set(map(id, self._undo))
+        for k, v in list(self._smaller.items()):
+            if k not in kept or v[1] is not v[0]:             # (one that saves little is remembered: tried once)
+                self._smaller.pop(k, None)
+        if not old or self._shrinking:
+            return
+        self._shrinking = True
+        found = self._smaller
+
+        def work():
+            try:
+                for s in old:
+                    found[id(s)] = (s, _shrink(s))
+            except Exception:  # (no memory for it: the steps stay as they are)
+                logging.getLogger(__name__).info("undo steps were not packed", exc_info=True)
+            finally:
+                self._shrinking = False
+        threading.Thread(target=work, daemon=True, name="undo-pack").start()
 
     def _trim(self) -> None:
         total = sum(map(len, self._undo)) + sum(map(len, self._redo))
@@ -2522,6 +2929,8 @@ class EditSession:
         return True
 
     def _reload(self, data: bytes) -> None:
+        if isinstance(data, _Small):
+            data = zlib.decompress(data)
         self.version += 1
         self.doc.close()
         self._ready = data                   # (the file is exactly this copy again)
@@ -2531,6 +2940,7 @@ class EditSession:
         elif self.password:
             self.doc.authenticate(self.password)
         self.doc._udp_protection = dict(self._prot) if self._prot else None
+        self.doc._udp_live = True
         self.dirty = True
 
     # ------------------------------------------------------------------ pages (Phase 34)
@@ -2548,6 +2958,15 @@ class EditSession:
         except Exception:
             self.rollback()
             raise
+
+    def change_pages(self, fn) -> list[int]:
+        """30 Dec 2026: any change of pages that stay where they are (Crop page), as one undo step."""
+        self._change(fn)
+        return list(range(self.doc.page_count))
+
+    def take(self, data: bytes) -> None:
+        """The file as the helper process gave it back (inside change_pages)."""
+        self._reload(data)
 
     def move_pages(self, pnos, before: int) -> list[int] | None:
         """Move the pages `pnos` (any selection, kept in their order) in front of page `before` (numbers as
@@ -2678,9 +3097,10 @@ class EditSession:
             h.update(os.urandom(8))                     # unreadable: just draw it again
         return h.digest()
 
-    def save_as(self, out: str) -> str:
+    def save_as(self, out: str, writer=None) -> str:
         """Writes a temporary file first and only then replaces the target, so a failure (the file open in
-        another program) never loses the edits. A protected PDF stays protected."""
+        another program) never loses the edits. A protected PDF stays protected. writer (Phase 131, gui/save_live):
+        writes a big PDF away from the window – f(doc, path, subset, garbage) -> True when it did."""
         from .pdf_tools import PdfError, save
         if os.path.abspath(out) == os.path.abspath(self.path) and not self.is_pdf:
             raise PdfError("The original isn't a PDF – use “Save as…” to save a new PDF")
@@ -2692,16 +3112,18 @@ class EditSession:
         fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=folder)
         os.close(fd)
         try:
+            away = bool(writer and not self._prot and writer(self.doc, tmp, True, 4))
             target = self.doc
-            if not self._prot:
+            if not self._prot and not away:
                 # fonts written by edits are whole font files (Arial ~1 MB); keep only the letters used – on a
                 # copy, so later edits in this session can still use every letter (Phase 28)
                 try:
-                    target = fitz.open("pdf", self.doc.tobytes())
+                    target = fitz.open("pdf", file_bytes(self.doc))
                     target.subset_fonts()
                 except Exception:  # noqa: BLE001
                     target = self.doc
-            save(target, tmp, garbage=4, deflate=True)   # Phase 98: 4 – the same picture / stream stored many
+            if not away:
+                save(target, tmp, garbage=4, deflate=True)   # Phase 98: 4 – the same picture / stream stored many
             # times kept once (a browser's print stores a page's pictures again on every page: the judgment PDF,
             # 131 pictures stored, 39 different – 3.2 MB → 1.2 MB; 300 pages with pictures: 0.4 s more)
             if target is not self.doc:

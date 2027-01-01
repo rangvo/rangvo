@@ -150,8 +150,8 @@ class QuickChoices(QFrame):
 
     def refresh(self):
         q = self._quick()
-        self.setVisible(bool(q))
-        if not q:
+        self.setVisible(bool(q.get("files")))                  # (30 Dec 2026: "Mix in one click" keeps its loudness there too)
+        if not q.get("files"):
             return
         fixes_busy = bool(getattr(self.ed, "fixes", None) and self.ed.fixes.busy)
         working = self.busy or fixes_busy

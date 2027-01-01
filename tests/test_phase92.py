@@ -67,6 +67,38 @@ def window(app, settings, tmp_path, monkeypatch):
     app.processEvents()
 
 
+class _Where:
+    """Phase 142: if a page is slow, the report says where the time went (the Player: 1.5 and 1.6 s in his runs of 27 and
+    28 Dec 2026, 0.08 s before; it can't be repeated in the cloud, where the player's library is missing)."""
+
+    def __enter__(self):
+        import collections
+        import threading
+
+        from udp.gui.idle_work import stack_of
+        self.seen, self.halt = collections.Counter(), threading.Event()
+        main = threading.main_thread().ident
+
+        def look():
+            while not self.halt.wait(0.03):
+                own = []
+                for f in reversed(stack_of(main, 60)):
+                    if len(own) < 4 and ("udp" in f.filename or "mpv" in f.filename or not own):
+                        own.append(f"{f.filename.replace(chr(92), '/').split('/')[-1]}:{f.lineno} {f.name}")
+                self.seen[" < ".join(own)] += 1
+        self.t = threading.Thread(target=look, daemon=True)
+        self.t.start()
+        return self
+
+    def __exit__(self, *_a):
+        self.halt.set()
+        self.t.join(1)
+
+    def text(self, warm) -> str:
+        parts = "; ".join(f"{n * 30} ms {w}" for w, n in self.seen.most_common(5))
+        return f"Parts still loading: {warm.is_alive()} (loaded {sorted(warm.loaded)}). Where: {parts}"
+
+
 def test_pages_are_made_in_idle_time_and_then_open_at_once(app, window):
     w = window
     assert "video" not in w.page_widgets and w.idle is not None
@@ -79,10 +111,12 @@ def test_pages_are_made_in_idle_time_and_then_open_at_once(app, window):
     assert {"video", "pdf", "library", "player"} <= set(w.page_widgets)
     assert w.page("video").editor_made                                 # (the Editor too)
     for key in ("video", "pdf", "library", "player"):
-        t = time.monotonic()
-        w.show_page(key)
-        app.processEvents()
-        assert time.monotonic() - t < 1.0, key                          # (a slow test PC: well under a second)
+        with _Where() as where:
+            t = time.monotonic()
+            w.show_page(key)
+            app.processEvents()
+            took = time.monotonic() - t
+        assert took < 1.0, f"{key}: {took:.2f} s. {where.text(w.idle.warm)}"                          # (a slow test PC: well under a second)
 
 
 def test_the_editor_is_made_only_when_needed(app, settings):

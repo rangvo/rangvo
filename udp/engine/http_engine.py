@@ -12,6 +12,8 @@ How it works (the same idea IDM uses):
 4. Segment positions are saved regularly, so a download survives pause, app
    restart or a power cut, and continues where it stopped.
 5. Every read goes through the global/per-download token bucket (speed limit).
+6. Phase 134: a server that refuses some of the connections keeps the ones it accepts – the others hand their part
+   back and stop; the number is remembered for that server (HOST_LIMITS) for a few hours.
 """
 from __future__ import annotations
 
@@ -25,7 +27,10 @@ from pathlib import Path
 
 from urllib.parse import urlparse
 
-import httpx
+from ..utils import leaving_out
+
+with leaving_out("click", "pygments"):            # (Phase 132: only httpx's own command line needs them)
+    import httpx
 
 from ..config import Settings
 from ..models import DownloadItem
@@ -38,6 +43,10 @@ CHUNK = 64 * 1024
 MIN_SEGMENT = 1024 * 1024          # don't create segments smaller than 1 MB
 MIN_STEAL = 2 * 1024 * 1024        # only split a segment with >= 2 MB left
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+REFUSED_STATUS = {403, 429, 503, 509}   # Phase 134: how servers say "too many connections" (403 also: expired)
+HOST_LIMITS: dict[str, tuple[int, float]] = {}   # server -> (connections it accepted, when) – this run only
+HOST_LIMIT_S = 6 * 3600
+SAMPLE = 64 * 1024                 # Phase 134: bytes compared before another address continues a file
 
 
 class DownloadStopped(Exception):
@@ -46,6 +55,7 @@ class DownloadStopped(Exception):
 
 class DownloadError(Exception):
     """Permanent failure (after retries)."""
+    kind = ""                           # Phase 134: the failure doctor's type, when it looked at this error
 
 
 class WebPageError(DownloadError):
@@ -54,6 +64,24 @@ class WebPageError(DownloadError):
     def __init__(self, url: str):
         super().__init__(f"This link is a web page, not a file: {url}")
         self.url = url
+
+
+class _Refused(Exception):
+    """Phase 134: the server refused this connection (REFUSED_STATUS); `error` is what it means if it was the only
+    one."""
+
+    def __init__(self, error: Exception):
+        super().__init__(str(error))
+        self.error = error
+
+
+class PersonCheckError(DownloadError):
+    """Phase 134: the website wants a person – a check or a countdown on its page. Rangvo never answers it."""
+    kind = "person_check"
+
+    def __init__(self):
+        super().__init__("The website wants to check that you're a person (or shows a countdown). Pass it in your browser "
+                         "and start the download there – Rangvo takes the file over.")
 
 
 HTML_EXTS = {".html", ".htm", ".xhtml", ".shtml", ".mhtml", ".mht"}
@@ -124,6 +152,8 @@ def request_headers(item: DownloadItem | None, url: str) -> dict:
             p = urlparse(item.referer)
             if p.scheme in ("http", "https") and p.netloc:
                 out["Referer"] = f"{p.scheme}://{p.netloc}/"
+    if item.stream_headers and same_site(item.url, url):         # (Phase 134: what the browser's player sent there)
+        out.update(item.stream_headers)
     if item.headers and same_site(origin, url):
         for k, v in item.headers.items():
             out[str(k)] = str(v)
@@ -223,6 +253,8 @@ def probe(client: httpx.Client, url: str, headers: dict | None = None, headers_f
                     size = None
             return ProbeResult(final_url, size, False, name, ctype, decode, disposition=bool(cd),
                                etag=etag, last_modified=modified)
+        if r.headers.get("cf-mitigated", "").lower() == "challenge":
+            raise PersonCheckError()
         _raise_for_status(r)
         raise DownloadError(f"Unexpected HTTP status {r.status_code}")
 
@@ -254,6 +286,8 @@ class HttpDownloader:
         self._errors: list[BaseException] = []
         self.client: httpx.Client | None = None
         self.decode = False
+        self._live = 0                  # Phase 134: connections still at work (under self.lock)
+        self._accepted = 0              # … how many were left after the server refused one (0 = it refused none)
 
     # ------------------------------------------------------------------ API
     def snapshot_segments(self) -> list[dict]:
@@ -267,7 +301,7 @@ class HttpDownloader:
         self.client = build_client(self.settings, item, max_connections=conns + 2)
         try:
             self._prepare(conns)
-            self._run_workers(conns)
+            self._run_workers(self._allowed(conns))
             return self._finish()
         finally:
             self.client.close()
@@ -364,6 +398,7 @@ class HttpDownloader:
         if not self.item.segments:
             return
         n = conns if self.item.resumable else 1
+        self._live, self._accepted = n, 0
         threads = [threading.Thread(target=self._worker, daemon=True, name=f"seg-{i}")
                    for i in range(n)]
         for t in threads:
@@ -374,6 +409,8 @@ class HttpDownloader:
         if fatal:
             raise fatal[0]
         self._check_stop()
+        if self._accepted:                     # (finished with fewer: the next file of this server starts with that)
+            HOST_LIMITS[self._server()] = (self._accepted, time.monotonic())
         # unknown-size stream: cut the file to what actually arrived
         for s in self.item.segments:
             if s["end"] is None and s.get("finished"):
@@ -386,11 +423,15 @@ class HttpDownloader:
                 idx = self._next_segment()
                 if idx is None:
                     return
+                gave_back = False
                 try:
-                    self._download_segment(idx)
+                    gave_back = self._download_segment(idx)
                 finally:
-                    with self.lock:
-                        self._assigned.discard(idx)
+                    if not gave_back:              # (given back: another connection may have it already)
+                        with self.lock:
+                            self._assigned.discard(idx)
+                if gave_back:
+                    return
         except BaseException as e:  # noqa: BLE001 - surfaced to run()
             with self.lock:
                 self._errors.append(e)
@@ -411,6 +452,7 @@ class HttpDownloader:
                     self._assigned.add(i)
                     return i
             if not self.item.resumable:
+                self._live -= 1
                 return None
             # work stealing: split the biggest active segment
             best, best_left = None, 0
@@ -422,6 +464,7 @@ class HttpDownloader:
                 if left > best_left:
                     best, best_left = i, left
             if best is None or best_left < MIN_STEAL:
+                self._live -= 1
                 return None
             s = segs[best]
             mid = s["pos"] + best_left // 2
@@ -432,15 +475,38 @@ class HttpDownloader:
             self._assigned.add(idx)
             return idx
 
-    def _download_segment(self, idx: int) -> None:
+    # ---------------------------------------------- Phase 134: servers that allow only a few connections
+    def _server(self) -> str:
+        return urlparse(self.item.final_url or self.item.url).netloc.lower()
+
+    def _allowed(self, conns: int) -> int:
+        """The connections to open: what this server accepted last time – a number you chose for this download wins."""
+        hit = HOST_LIMITS.get(self._server())
+        if self.item.connections or not hit or time.monotonic() - hit[1] > HOST_LIMIT_S:
+            return conns
+        return max(1, min(conns, hit[0]))
+
+    def _give_back(self, idx: int, refused: bool) -> bool:
+        """Stop this connection and leave its part to the others. False when it is the last one still at work."""
+        with self.lock:
+            if self._live <= 1:
+                return False
+            self._live -= 1
+            if refused:
+                self._accepted = self._live
+            self._assigned.discard(idx)
+        return True
+
+    def _download_segment(self, idx: int) -> bool:
+        """Fetch one part. True: this connection stops and gave the part back (Phase 134)."""
         item = self.item
-        attempt = 0
+        attempt = refusals = 0
         while True:
             self._check_stop()
             with self.lock:
                 seg = item.segments[idx]
                 if self._done(seg) or (seg["end"] is None and seg.get("finished")):
-                    return
+                    return False
                 pos, end = seg["pos"], seg["end"]
             url = item.final_url or item.url
             headers = request_headers(item, url)
@@ -461,17 +527,30 @@ class HttpDownloader:
                 with self.lock:
                     seg = item.segments[idx]
                     if self._done(seg):
-                        return
+                        return False
                     if seg["end"] is None and seg.get("finished"):
-                        return
+                        return False
                 # stream ended early -> retry from current position
                 raise httpx.ReadError("connection closed before the range was complete")
             except (DownloadStopped, DownloadError):
                 raise
-            except (ConnectionError, TimeoutError, httpx.TransportError,
+            except (_Refused, ConnectionError, TimeoutError, httpx.TransportError,
                     httpx.HTTPStatusError) as e:
+                if isinstance(e, _Refused):
+                    if self._give_back(idx, True):
+                        log.info("%s refused a connection (%s) – going on with fewer", self._server(), _short(e))
+                        return True
+                    e = e.error
+                    if isinstance(e, DownloadError):    # (403: the refused ones may still count there – ask again)
+                        refusals += 1
+                        if not self._accepted or refusals > 2:
+                            raise e from None
+                        self._sleep_backoff(refusals)
+                        continue
                 attempt += 1
                 if attempt > self.settings.max_retries:
+                    if self._give_back(idx, False):     # (the other connections still work: they finish it)
+                        return True
                     raise DownloadError(f"Failed after {attempt - 1} retries: {_short(e)}") from e
                 log.info("segment %s retry %s: %s", idx, attempt, _short(e))
                 self._sleep_backoff(attempt)
@@ -487,6 +566,11 @@ class HttpDownloader:
                         raise DownloadError("The file on the server changed while it was downloading – "
                                             "use Redownload to get the new version")
                     raise DownloadError("Server stopped supporting resume (sent the whole file)")
+                if r.status_code in REFUSED_STATUS:
+                    try:
+                        _raise_for_status(r)
+                    except (DownloadError, httpx.HTTPStatusError) as e:
+                        raise _Refused(e) from None
                 if r.status_code != 206:
                     _raise_for_status(r)
             elif r.status_code != 200:
@@ -566,6 +650,40 @@ class HttpDownloader:
         while time.monotonic() < end:
             self._check_stop()
             time.sleep(0.1)
+
+
+def same_file(item: DownloadItem, new: DownloadItem, settings: Settings) -> bool | None:
+    """Phase 134 – may `new` (another address) continue the file of `item`? True: the size fits and the bytes already
+    here are the same there; False: another file, a web page, or it can't be reached; None: nothing to compare yet.
+    Two files joined by mistake would look finished and be broken, so the bytes are looked at, not only the size."""
+    client = build_client(settings, new, max_connections=2)
+    try:
+        info = probe(client, new.url, headers_for=lambda u: request_headers(new, u))
+        if info.is_web_page:
+            return False
+        if item.size and info.size != item.size:
+            return False
+        part = Path(item.part_path) if item.part_path else None
+        best = max((s for s in item.segments if s["pos"] > s["start"]), key=lambda s: s["pos"] - s["start"],
+                   default=None)
+        if best is None or part is None or not part.exists() or not info.resumable:
+            return True if item.size else None
+        n = min(SAMPLE, best["pos"] - best["start"])
+        a = best["pos"] - n
+        with open(part, "rb") as f:
+            f.seek(a)
+            have = f.read(n)
+        r = _stream_following(client, info.final_url, lambda u: request_headers(new, u),
+                              {"Range": f"bytes={a}-{a + n - 1}"})
+        try:
+            return r.status_code == 206 and r.read() == have
+        finally:
+            r.close()
+    except (DownloadError, httpx.HTTPError, OSError, ValueError) as e:
+        log.info("%s can't continue the file: %s", _redact(new.url), _short(e))
+        return False
+    finally:
+        client.close()
 
 
 def _redact(url: str) -> str:

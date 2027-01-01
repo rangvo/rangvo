@@ -273,15 +273,10 @@ def colour_report(frames, grade: dict) -> dict:
 # ====================================================================== steady the shake
 def camera_path(path: str, rotate: int = 0, width: int = 480, progress=None, stop=None):
     """The camera's movement between frames: [(dx, dy, da)] in full-size pixels and radians, and the frame rate."""
-    import av
     import cv2
     np = _np()
-    with av.open(path) as c:
-        s = c.streams.video[0]
-        fps = float(s.average_rate or s.guessed_rate or 30)
-        full_w = s.codec_context.width
-        dur = float(s.duration * s.time_base) if s.duration else float(c.duration or 0) / 1e6
-    del full_w
+    info = vsmart.video_info(path)
+    fps, dur = info["fps"], info["duration"]
     moves, prev, img = [], None, None
     for t, img in vsmart._frames(path, 0.0, dur + 1.0, width, "gray", 0.0, stop):
         img = _upright(np, img, rotate)
@@ -372,7 +367,6 @@ def steady(path: str, out: str, strength: str = "Remove tremble", rotate: int = 
     in only as much as the moves need. Returns {"zoom", "frames", "shake_px", "mode"}; {"skipped": True} for a shot
     that doesn't shake. The picture comes out upright (FFmpeg turns phone videos itself; `rotate` is for the
     shake measure)."""
-    import av
     exe = ffmpeg_exe()
     if not exe:
         raise QuickError("FFmpeg is missing")
@@ -385,11 +379,8 @@ def steady(path: str, out: str, strength: str = "Remove tremble", rotate: int = 
     shake = shake_of(path, rotate, part(0.0, 0.15), stop)
     if shake < 0.15:
         return {"skipped": True, "zoom": 1.0, "frames": 0, "shake_px": shake, "mode": mode}   # (a tripod shot)
-    with av.open(path) as c:
-        s = c.streams.video[0]
-        fps = float(s.average_rate or s.guessed_rate or 30)
-        dur = float(s.duration * s.time_base) if s.duration else float(c.duration or 0) / 1e6
-        has_audio = bool(c.streams.audio)
+    info = vsmart.video_info(path)
+    fps, dur, has_audio = info["fps"], info["duration"], info["has_audio"]
     work = tempfile.mkdtemp(prefix="steady-")
     tmp = out + ".part.mp4"
     try:
@@ -433,8 +424,7 @@ def steady(path: str, out: str, strength: str = "Remove tremble", rotate: int = 
                     pass
         import shutil
         shutil.rmtree(work, ignore_errors=True)
-    with av.open(out) as c:
-        frames = c.streams.video[0].frames or int(round(dur * fps))
+    frames = vsmart.video_info(out)["frames"] or int(round(dur * fps))
     return {"zoom": round(zoom, 4), "frames": int(frames), "shake_px": shake, "mode": mode}
 
 
@@ -671,7 +661,9 @@ def build(files: list[str], purpose: str, steps: dict, o: dict | None = None, sa
         for aid in sound_ids:
             c = p.clip(aid)
             try:
-                audio = vsmart.read_sound(p.media_of(c).path, c.inp, min(c.dur, 120.0))
+                audio = vsmart.read_sound(p.media_of(c).path, c.inp, min(c.dur, 120.0), stop)
+            except Stopped:
+                raise
             except Exception:  # noqa: BLE001  (unreadable: the plain chain)
                 audio = None
             p.set_afx([aid], vaudio.clean_fx(voice_fx(audio)))
@@ -708,9 +700,9 @@ def build(files: list[str], purpose: str, steps: dict, o: dict | None = None, sa
                 continue
         if cut and aid:
             c = p.clip(aid)
-            say("Finding the pauses…", (k + 0.45) / n)
-            audio = vsmart.read_sound(p.media_of(c).path, c.inp, c.dur)
-            found, _thr = vsmart.quiet_ranges(audio, None, 0.6, vsmart.PAUSE_PAD)
+            say("Finding the pauses…", 0.4 + 0.55 * k / n)
+            found, _thr = vsmart.quiet_in(p.media_of(c).path, c.inp, c.dur, 0.6, vsmart.PAUSE_PAD, stop,
+                                          lambda f, k=k: say(None, 0.4 + 0.55 * (k + f) / n))
             total = sum(b - a for a, b in found)
             if found and total < 0.9 * c.dur:
                 removed += p.remove_ranges(aid, [(c.start + a, c.start + b) for a, b in found]) or total

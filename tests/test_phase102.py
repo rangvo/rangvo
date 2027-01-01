@@ -280,6 +280,7 @@ def test_popular_now_has_stand_ins_arrows_and_a_fade(qapp_85, settings, monkeypa
         gate.wait(10)
         return [bw.WorldBook(f"/works/OL{i}W", f"Book {i}", [f"Author {i}"]) for i in range(12)], True
     monkeypatch.setattr(bw, "trending", trending)
+    monkeypatch.setattr(bw, "gutenberg_popular", lambda s=None: [])     # (Phase 132: never the real internet)
     monkeypatch.setattr(bw, "covers", lambda books, s=None, size="M": {})
     c = PopularCard(settings)
     c.resize(460, 420)

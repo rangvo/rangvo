@@ -74,7 +74,8 @@ def test_workspaces_show_their_panels_and_lend_the_controls(qapp_85, editor):
     v = _pick(qapp_85, ed, "talk.mp4")
     assert ed.workspace == "edit" and ed.left_stack.isVisible() and ed.right_stack.isVisible()
     assert not ed.sound_b.isVisible() and ed.export_b.isVisible()
-    # Colour: the colour controls move under the picture, side by side; the clips on the left; scopes on
+    # Colour, "Controls below": they move under the picture, side by side; the clips on the left; scopes on
+    ed.set_colour_place("below")                       # (30 Dec 2026: right of the picture is the start now – test_colour_page.py)
     ed.show_workspace("colour")
     qapp_85.processEvents()
     assert ed.colour_box.parentWidget() is ed.colour_dock and ed.colour_box.isVisible()

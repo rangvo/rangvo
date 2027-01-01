@@ -243,6 +243,18 @@ def load():
         return None
 
 
+def sound_device() -> bool:
+    """Something to hear it with is connected (Windows' own count, asked in no time – it changes with every plug).
+    Phase 130; mpv would wait several seconds for a device that isn't there."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        return ctypes.windll.winmm.waveOutGetNumDevs() > 0
+    except Exception:  # noqa: BLE001  (can't tell: try, the clock is watched anyway)
+        return True
+
+
 def load_error() -> str:
     return _error
 
@@ -253,13 +265,39 @@ def load_error() -> str:
 # with an access violation (the "player shutdown" crash). Every mpv the app makes is known here, asked whether it
 # is still alive before use, and stopped once – all of them before Qt goes away (the app's exit, a test run's end).
 _LIVE: weakref.WeakSet = weakref.WeakSet()
+_SILENT: weakref.WeakSet = weakref.WeakSet()       # (made to play without sound: tests, a window without a screen)
+# 30 Dec 2026: no sound card when a film starts → it goes on without one and can get it later (gui/sound_out.py);
+# without this mpv drops the film's sound for good.
+KEEP_SOUND = {"audio_fallback_to_null": "yes"}
 
 
-def track(p):
+def track(p, silent: bool = False):
     """Remember a new mpv player (returns it)."""
     if p is not None:
         _LIVE.add(p)
+        if silent:
+            _SILENT.add(p)
+        from . import crash
+        crash.step("a player engine (mpv) started")
     return p
+
+
+def sound_again(only_missing: bool = False) -> int:
+    """Every player opens its sound again, the film goes on (never waited for: a Bluetooth speaker can take seconds).
+    only_missing: only those that found no sound card. Returns how many were asked."""
+    n = 0
+    for p in list(_LIVE):
+        if not alive(p) or p in _SILENT:
+            continue
+        try:
+            if only_missing and p._get_property("current-ao") != "null":
+                continue
+            # (the class is asked: a player in the helper answers None for a name it doesn't know, and never waits anyway)
+            (p.command_async if hasattr(type(p), "command_async") else p.command)("ao-reload")
+            n += 1
+        except Exception:  # noqa: BLE001 – (being made or stopped)
+            continue
+    return n
 
 
 def alive(p) -> bool:

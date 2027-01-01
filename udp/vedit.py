@@ -46,10 +46,11 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
-from . import vaudio
+from . import vaudio, vcaptions
 from .tools import ffmpeg_exe, ffprobe_exe
+from .vkeep import into_place
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 FORMAT = "udp-video-project"
@@ -60,7 +61,10 @@ VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v", "
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".aiff", ".aif"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 IMAGE_SECONDS = 5.0                      # a picture placed on the timeline (can be stretched as long as you like)
-GEN_KINDS = ("title", "shape", "color")  # clips made by the app, no file (Phase 54)
+GEN_KINDS = ("title", "shape", "color", "adjust")   # clips made by the app, no file (Phase 54; 137: adjustment clips –
+#                                          their colour is put on everything under them)
+MARKER_COLOURS = {"blue": "#4f8cff", "green": "#3ec27a", "yellow": "#f1c40f", "red": "#e5534b", "purple": "#a970ff",
+                  "white": "#e8e8ee"}
 STILL_KINDS = ("image",) + GEN_KINDS     # no length of their own
 SAMPLE_RATE = 48000
 
@@ -71,6 +75,29 @@ class EditError(Exception):
 
 def _id() -> str:
     return uuid.uuid4().hex[:10]
+
+
+def _own(v):
+    """A copy of a setting that shares nothing with it (Phase 137: numbers and words need none, an empty list or dict a new
+    one – copy.deepcopy looked at everything and took ten times as long with 500 clips)."""
+    if isinstance(v, (str, int, float, bool)) or v is None:
+        return v
+    if not v and type(v) in (list, dict):
+        return type(v)()
+    return copy.deepcopy(v)
+
+
+def _twin(o):
+    """The same media / track / clip once more."""
+    n = object.__new__(type(o))
+    n.__dict__.update({k: _own(v) for k, v in o.__dict__.items()})
+    return n
+
+
+def _fields(o) -> dict:
+    """dataclasses.asdict for media, tracks and clips (Phase 137: quicker – they hold only plain values)."""
+    d = o.__dict__
+    return {k: _own(d[k]) for k in type(o).__dataclass_fields__}
 
 
 # ------------------------------------------------------------------ media
@@ -139,12 +166,58 @@ def _exif_turn(path: str) -> int:
     return {3: 180, 4: 180, 5: 90, 6: 90, 7: 270, 8: 270}.get(o, 0)
 
 
+def look_inside(path: str) -> dict:
+    """What FFprobe would say about the file, as far as probe() needs it – read by PyAV (runs in the video helper)."""
+    import av
+
+    from . import vcomp
+    if vcomp.TRACE:
+        vcomp.TRACE(path)
+    try:
+        with av.open(path) as c:
+            streams = []
+            for s in c.streams:
+                d = {"codec_type": s.type, "duration": float(s.duration * s.time_base) if s.duration and s.time_base else 0,
+                     "tags": {k.lower(): v for k, v in (s.metadata or {}).items()}}
+                if s.type == "video":
+                    cc = s.codec_context
+                    d.update(width=cc.width, height=cc.height, codec_name=cc.name, avg_frame_rate=str(s.average_rate or 0),
+                             r_frame_rate=str(s.base_rate or 0), disposition={"attached_pic": int("attached_pic" in str(
+                                 getattr(s.disposition, "name", "") or s.disposition))})
+                streams.append(d)
+            pic = next((i for i, d in enumerate(streams) if d["codec_type"] == "video" and
+                        not d["disposition"]["attached_pic"]), None)
+            if pic is not None and os.path.splitext(path)[1].lower() not in IMAGE_EXTS:      # (a photo's turn: _exif_turn)
+                f = next(c.decode(c.streams[pic]))          # (how a phone's video is turned is written beside its first picture)
+                streams[pic]["side_data_list"] = [{"rotation": f.rotation}] if f.rotation else []
+            return {"streams": streams, "format": {"duration": (c.duration or 0) / 1e6}}
+    finally:
+        if vcomp.TRACE:
+            vcomp.TRACE("")
+
+
+def _quick_look(path: str) -> dict | None:
+    """30 Dec 2026 – the same facts from the video helper's process: on his PC every start of ffprobe.exe took 0.6 to 13.5 s,
+    the reading itself 0.03. None: ask FFprobe as before (it also words the errors)."""
+    from . import vhelper
+    if not vhelper.enabled():
+        return None
+    try:
+        info = vhelper.run_job("look", {"path": os.path.abspath(path)})
+    except Exception:  # noqa: BLE001 – (a kind PyAV can't read, a helper that can't start: the old way)
+        return None
+    kinds = [d for d in info["streams"] if d["codec_type"] in ("video", "audio")]
+    return info if kinds and all(d["codec_type"] == "audio" or d["width"] and d["height"] for d in kinds) else None
+
+
 def probe(path: str) -> Media:
     """What a file holds (FFprobe): kind, length, picture size, frame rate, sound."""
     ext = os.path.splitext(path)[1].lower()
-    exe = ffprobe_exe()
-    info: dict = {}
-    if exe:
+    info = _quick_look(path)
+    exe = ffprobe_exe() if info is None else None
+    if info is not None:
+        pass
+    elif exe:
         r = subprocess.run([exe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
                            timeout=60)
@@ -232,6 +305,7 @@ class Clip:
     blend: bool = False                  # slow motion: blend neighbouring frames (smoother than repeating them)
     keep_pitch: bool = True              # sound at another speed keeps its pitch
     grade: dict = field(default_factory=dict)   # colour (vgrade.DEFAULTS keys) – picture clips
+    look_group: str = ""                 # 30 Dec 2026: the clips with this letter share Project.grades[letter]
     pan: float = 0.0                     # Phase 57 – sound: balance −1 … +1
     channels: str = "stereo"             # sound: stereo | mono | left | right | swap (vaudio.CHANNELS)
     afx: list = field(default_factory=list)     # sound: the clip's effects (vaudio)
@@ -395,7 +469,7 @@ RAMPS = {
 }
 
 
-SUBTITLE_LOOK = {"size": 0.055, "bold": True, "anchor": "bc", "box": True, "box_opacity": 0.55, "shadow": False,
+SUBTITLE_LOOK = {"safe": 1, "size": 0.055, "bold": True, "anchor": "bc", "box": True, "box_opacity": 0.55, "shadow": False,
                  "in": "none", "out": "none", "margin": 0.08}
 
 
@@ -498,20 +572,24 @@ class Project:
     media: dict = field(default_factory=dict)            # id -> Media
     tracks: list = field(default_factory=list)           # top to bottom: video tracks (V2 above V1), audio tracks
     clips: list = field(default_factory=list)
+    waiting: list = field(default_factory=list)          # captions of parts cut out of the video (vcaptions.follow)
     zone: list | None = None             # [in, out] – the part to export / play (I / O)
     path: str = ""                       # the project file (not stored inside it)
     master_db: float = 0.0               # Phase 57: the master fader
     master_fx: list = field(default_factory=list)       # the master's effects (vaudio), last before the file
     proxy_on: bool = True                # Phase 58: the monitor reads a video's proxy when one has been made
     proxy_height: int = 540              # proxies: lines on the short side (360 / 540 / 720)
-    proxy_auto: bool = False             # make proxies for big videos as they are added
+    proxy_auto: bool = False             # make proxies for big videos as they are added (on in a new project)
     render_cache: bool = True            # the monitor plays rendered parts from the render cache
     quick: dict = field(default_factory=dict)   # Phase 88: how Quick edit made it (files, purpose, steps, music, loud)
+    grades: dict = field(default_factory=dict)       # 30 Dec 2026: colour on top of the clips': {"film": …, "A": …}
+    markers: list = field(default_factory=list)      # Phase 137: [{"id", "t", "name", "color"}] in time order
 
     # ---- creating
     @classmethod
     def new(cls) -> "Project":
         p = cls()
+        p.proxy_auto = True                                  # (Phase 137: 4K plays smoothly without being asked)
         p.tracks = [Track(_id(), "video", "V2"), Track(_id(), "video", "V1"), Track(_id(), "audio", "A1"),
                     Track(_id(), "audio", "A2")]
         return p
@@ -706,6 +784,242 @@ class Project:
         else:
             raise ValueError(edge)
 
+    # ---- trimming with the neighbours (Phase 137): ripple, roll, slip, slide
+    def _spare(self, c: Clip) -> tuple[float, float]:
+        """How much more of its file there is before and after what the clip shows (timeline seconds at its speed)."""
+        m = self.media_of(c)
+        if m.still:
+            return math.inf, math.inf
+        r = c.rate() or 1.0
+        before, after = max(0.0, c.inp) / r, max(0.0, m.duration - c.inp - c.span()) / r
+        return (after, before) if c.reverse else (before, after)
+
+    def _same_edges(self, c: Clip, start: bool = True, end: bool = True) -> list[Clip]:
+        """The clip and the ones linked to it that begin / end with it (its sound)."""
+        return [g for g in (self.clip(i) for i in self.linked([c.id])) if g.id == c.id or (
+            (not start or abs(g.start - c.start) < 1e-6) and (not end or abs(g.end - c.end) < 1e-6))]
+
+    def _head(self, g: Clip, d: float) -> None:
+        """Take d seconds off its beginning (d < 0: show more); its place on the timeline is the caller's."""
+        r = g.rate()
+        if not g.reverse:
+            g.inp = max(0.0, self.q(g.inp + d) if abs(r - 1) < 1e-9 and not g.ramp else round(g.inp + d * r, 6))
+        g.dur = self.q(g.dur - d)
+
+    def _tail(self, g: Clip, d: float) -> None:
+        """Make its end d seconds later (d < 0: earlier)."""
+        if g.reverse:
+            g.inp = max(0.0, round(g.inp - d * g.rate(), 6))
+        g.dur = self.q(g.dur + d)
+
+    @staticmethod
+    def _between(d: float, low: float, high: float) -> float:
+        return max(low, min(high, d))
+
+    def _whole(self, d: float) -> float:
+        """d on the frame grid, towards 0 (never past a limit it was held to)."""
+        n = d * self.fps
+        return (math.floor(n + 1e-6) if n >= 0 else math.ceil(n - 1e-6)) / self.fps
+
+    def ripple_trim(self, cid: str, edge: str, t: float) -> float:
+        """Move the clip's start or end to t, and everything after it on its tracks (with the clips linked to that) moves
+        along: no gap, nothing covered. Returns how much longer the clip became."""
+        c = self.clip(cid)
+        group = self._same_edges(c)
+        f = self.frame()
+        if edge == "out":
+            d = self._between(t - c.end, max(f - g.dur for g in group), min(self._spare(g)[1] for g in group))
+        elif edge == "in":
+            d = self._between(c.start - t, max(f - g.dur for g in group), min(self._spare(g)[0] for g in group))
+        else:
+            raise ValueError(edge)
+        d = self._whole(d)
+        tracks = {g.track for g in group}
+        mine = {g.id for g in group}
+        after = {o.id for o in self.clips if o.track in tracks and o.id not in mine and o.start >= c.end - 1e-6}
+        after = (self.linked(after) if after else set()) - mine
+        self._check_locked(tracks | {self.clip(i).track for i in after})
+        if abs(d) < 1e-9:
+            return 0.0
+        moved = [self.clip(i) for i in after]
+        if d < 0 and any(o.start + d < -1e-6 for o in moved):
+            raise EditError("A clip linked to one after this is in the way")
+        for g in group:
+            self._tail(g, d) if edge == "out" else self._head(g, -d)
+        for o in moved:
+            o.start = self.q(o.start + d)
+        for o in moved + group:
+            if not self._free(o.track, o.start, o.end, ignore={o.id}):
+                raise EditError(f"There's another clip on {self.track(o.track).name} in the way")
+        return d
+
+    def cut_after(self, c: Clip) -> Clip | None:
+        """The clip that begins where c ends, on its track."""
+        return self.next_adjacent(c)
+
+    def roll(self, cid: str, t: float) -> float:
+        """Move the cut between this clip and the next one to t: one gets longer by what the other gets shorter. Returns
+        how far it moved."""
+        a = self.clip(cid)
+        b = self.next_adjacent(a)
+        if b is None:
+            raise EditError("There's no clip right after this one")
+        left, right = self._same_edges(a, start=False), self._same_edges(b, end=False)
+        self._check_locked({g.track for g in left + right})
+        f = self.frame()
+        d = self._between(t - a.end, max([f - g.dur for g in left] + [-self._spare(g)[0] for g in right]),
+                          min([self._spare(g)[1] for g in left] + [g.dur - f for g in right]))
+        d = self._whole(d)
+        tracks_l, tracks_r = {g.track: g for g in left}, {g.track: g for g in right}
+        for tid in set(tracks_l) ^ set(tracks_r):            # (sound on one side only: it must have room)
+            g = tracks_l.get(tid) or tracks_r.get(tid)
+            lo, hi = (g.end, g.end + d) if tid in tracks_l else (g.start + d, g.start)
+            if lo < hi - 1e-6 and not self._free(tid, lo, hi, ignore={g.id}):
+                raise EditError(f"There's another clip on {self.track(tid).name} in the way")
+        for g in left:
+            self._tail(g, d)
+        for g in right:
+            self._head(g, d)
+            g.start = self.q(g.start + d)
+        return d
+
+    def slip(self, cid: str, d: float) -> float:
+        """Show another part of the file in the same place on the timeline: d seconds later in it (d < 0: earlier).
+        Returns how far."""
+        c = self.clip(cid)
+        group = [g for g in self._same_edges(c) if not self.media_of(g).still]
+        if self.media_of(c).still or not group:
+            raise EditError("Pictures and titles have nothing more to show")
+        self._check_locked({g.track for g in group})
+        room = [(self._spare(g)[::-1] if g.reverse else self._spare(g)) for g in group]   # (in the file's direction)
+        d = self._whole(self._between(d, -min(x[0] for x in room), min(x[1] for x in room)))
+        for g in group:
+            r = g.rate()
+            g.inp = max(0.0, self.q(g.inp + d) if abs(r - 1) < 1e-9 and not g.ramp else round(g.inp + d * r, 6))
+        return d
+
+    def slide(self, cid: str, d: float) -> float:
+        """Move the clip between its neighbours: the one before gets longer or shorter, the one after makes up for it.
+        Returns how far."""
+        c = self.clip(cid)
+        group = self._same_edges(c)
+        f = self.frame()
+        low, high = -c.start, math.inf
+        befores, afters = [], []
+        for g in group:
+            a, b = self.prev_adjacent(g), self.next_adjacent(g)
+            if a is not None:
+                befores.append(a)
+                low, high = max(low, f - a.dur), min(high, self._spare(a)[1])
+            else:
+                low = max(low, max((o.end for o in self.on_track(g.track) if o.end <= g.start + 1e-6), default=0.0)
+                          - g.start)
+            if b is not None:
+                afters.append(b)
+                low, high = max(low, -self._spare(b)[0]), min(high, b.dur - f)
+            else:
+                nxt = min((o.start for o in self.on_track(g.track) if o.id != g.id and o.start >= g.end - 1e-6),
+                          default=math.inf)
+                high = min(high, nxt - g.end)
+        if not befores and not afters:
+            raise EditError("There's no clip right before or after this one")
+        self._check_locked({g.track for g in group + befores + afters})
+        d = self._whole(self._between(d, low, high))
+        for a in befores:
+            self._tail(a, d)
+        for g in group:
+            g.start = self.q(g.start + d)
+        for b in afters:
+            self._head(b, d)
+            b.start = self.q(b.start + d)
+        return d
+
+    # ---- markers (Phase 137)
+    def add_marker(self, t: float, name: str = "", color: str = "blue") -> dict:
+        t = self.q(max(0.0, t))
+        for k in self.markers:
+            if abs(k["t"] - t) < self.frame() / 2:
+                raise EditError("There's a marker here already – double-click it to name it")
+        k = {"id": _id(), "t": t, "name": str(name)[:80], "color": color if color in MARKER_COLOURS else "blue"}
+        self.markers = sorted([*self.markers, k], key=lambda x: x["t"])
+        return k
+
+    def marker(self, mid: str) -> dict:
+        for k in self.markers:
+            if k["id"] == mid:
+                return k
+        raise EditError("That marker doesn't exist any more")
+
+    def set_marker(self, mid: str, t: float | None = None, name: str | None = None, color: str | None = None) -> None:
+        k = self.marker(mid)
+        if t is not None:
+            k["t"] = self.q(max(0.0, t))
+        if name is not None:
+            k["name"] = str(name)[:80]
+        if color in MARKER_COLOURS:
+            k["color"] = color
+        self.markers.sort(key=lambda x: x["t"])
+
+    def remove_marker(self, mid: str) -> None:
+        self.marker(mid)
+        self.markers = [k for k in self.markers if k["id"] != mid]
+
+    # ---- chosen settings from another clip (Phase 137)
+    ATTRIBUTES = {"colour": "Colour", "motion": "Position, size, turn, opacity, crop", "speed": "Speed and direction",
+                  "volume": "Volume and its keyframes", "fades": "Fades", "effects": "Sound effects",
+                  "balance": "Balance and channels"}
+
+    @staticmethod
+    def attributes_of(c: Clip, audio: bool) -> list[str]:
+        """What this clip has to give (only what differs from an untouched clip)."""
+        has = {"volume": bool(c.vol_keys) or abs(c.gain_db) > 0.01, "fades": c.fade_in > 0 or c.fade_out > 0,
+               "effects": bool(c.afx), "balance": abs(c.pan) > 1e-3 or c.channels != "stereo"} if audio else {
+            "colour": bool(c.grade), "motion": c.fit != "fit" or bool(c.props) or any(c.keys.values()),
+            "speed": c.retimed()}
+        return [k for k, v in has.items() if v]
+
+    def paste_attributes(self, ids, sources: list[Clip], what) -> None:
+        """Give these clips the chosen settings of the copied ones – picture settings to picture clips, sound settings to
+        sound clips (each from the first copied clip of its kind that has them)."""
+        group = [self.clip(i) for i in ids]
+        self._check_locked({c.track for c in group})
+        done = 0
+        for k in what:
+            audio = k in ("volume", "fades", "effects", "balance")
+            to = [c for c in group if (self.track(c.track).kind == "audio") == audio]
+            src = next((s for s in sources if k in self.attributes_of(s, audio)), None)
+            if src is None or not to:
+                continue
+            if k == "colour":
+                to = [c for c in to if self.gradable(c)]
+                for c in to:
+                    c.grade = copy.deepcopy(src.grade)
+            elif k == "motion":
+                self.paste_motion([c.id for c in to], {"fit": src.fit, "props": src.props, "keys": src.keys,
+                                                       "inp": src.inp})
+            elif k == "speed":
+                to = [c for c in to if not self.media_of(c).still]
+                for c in to:
+                    if src.ramp:
+                        self.set_ramp([c.id], src.ramp)
+                    else:
+                        self.set_speed([c.id], src.speed, src.reverse, keep_pitch=src.keep_pitch, blend=src.blend,
+                                       flow=src.flow)
+            for c in to:
+                if k == "volume":
+                    c.gain_db = src.gain_db
+                    shift = c.inp - src.inp
+                    c.vol_keys = [[round(x[0] + shift, 6), x[1]] for x in src.vol_keys]
+                elif k == "fades":
+                    c.fade_in, c.fade_out = min(src.fade_in, c.dur), min(src.fade_out, c.dur)
+                elif k == "effects":
+                    c.afx = copy.deepcopy(src.afx)
+                elif k == "balance":
+                    c.pan, c.channels = src.pan, src.channels
+            done += len(to)
+        if not done:
+            raise EditError("Nothing on the copied clip fits the selected ones")
+
     # ---- cutting
     def split(self, at: float, ids=None) -> list[str]:
         """Cut clips at timeline time `at`: the given ones (and their linked clips), or every clip under it on
@@ -729,7 +1043,7 @@ class Project:
             right = Clip(_id(), c.media, c.track, at, round(r_inp, 6), self.q(c.end - at), c.gain_db,
                          fit=c.fit, props=dict(c.props), keys=copy.deepcopy(c.keys), gen=copy.deepcopy(c.gen),
                          fade_out=c.fade_out, speed=c.speed, reverse=c.reverse, blend=c.blend,
-                         keep_pitch=c.keep_pitch, grade=copy.deepcopy(c.grade), pan=c.pan, channels=c.channels,
+                         keep_pitch=c.keep_pitch, grade=copy.deepcopy(c.grade), look_group=c.look_group, pan=c.pan, channels=c.channels,
                          afx=copy.deepcopy(c.afx), vol_keys=copy.deepcopy(c.vol_keys), flow=c.flow,
                          fixes=copy.deepcopy(c.fixes))
             if c.ramp:                                           # (each piece keeps its part of the ramp)
@@ -1151,7 +1465,8 @@ class Project:
         mid = f"gen_{kind}"
         if mid not in self.media:
             self.media[mid] = Media(mid, "", kind, 0.0, 0, 0, 0.0, False, True,
-                                    {"title": "Title", "shape": "Shape", "color": "Colour"}[kind])
+                                    {"title": "Title", "shape": "Shape", "color": "Colour",
+                                     "adjust": "Adjustment"}[kind])
         return self.media[mid]
 
     def add_generated(self, kind: str, gen: dict, tid: str | None = None, start: float = 0.0,
@@ -1263,12 +1578,13 @@ class Project:
         "in" | "out", "lin" | "qsin")]}. A cross-fade at a cut lets the clip before play on past its end and the clip
         after start early (as far as their files have sound – otherwise the fade happens inside the clip)."""
         out = []
-        for c in self.on_track(tid):
+        cs = self.on_track(tid)                              # (in order: a clip's neighbours are beside it)
+        for i, c in enumerate(cs):
             m = self.media_of(c)
             s, e, src = c.start, c.end, c.inp
             fades = []
             if c.trans:
-                a = self.prev_adjacent(c)
+                a = cs[i - 1] if i and abs(cs[i - 1].end - c.start) < 1e-6 else None
                 if a is not None:
                     d = min(float(c.trans.get("dur", 1.0)), a.dur, c.dur)
                     pre = min(d / 2, c.inp) if not c.retimed() else 0.0
@@ -1277,7 +1593,7 @@ class Project:
                 else:
                     d = min(float(c.trans.get("dur", 1.0)), c.dur)
                     fades.append((c.start, c.start + d, "in", "qsin"))
-            nxt = self.next_adjacent(c)
+            nxt = cs[i + 1] if i + 1 < len(cs) and abs(cs[i + 1].start - c.end) < 1e-6 else None
             if nxt is not None and nxt.trans:
                 d = min(float(nxt.trans.get("dur", 1.0)), c.dur, nxt.dur)
                 left = (m.duration - (c.inp + c.dur)) if m.duration > 0 and not c.retimed() else 0.0
@@ -1383,21 +1699,76 @@ class Project:
                 changes.append((g, old_end))
         self._ripple(changes, ripple)
 
-    def set_grade(self, ids, values: dict | None) -> None:
-        """Colour of picture clips: the keys given (None removes one); values=None resets the grade."""
-        cs = [c for c in self.pictures(ids) if not self.media_of(c).generated]
+    def set_grade(self, ids, values: dict | None, scope: str = "clip") -> None:
+        """Colour of picture clips: the keys given (None removes one); values=None resets the grade. scope "group": the
+        colour the first clip's group shares (made now if it has none) · "film": the colour over the whole film."""
+        cs = [c for c in self.pictures(ids) if self.gradable(c)]
         if not cs:
             raise EditError("Select a video or picture clip first")
-        for c in cs:
-            self._check_locked([c.track])
+        if scope == "clip":
+            self._check_locked([c.track for c in cs])
+            grades = [c.grade for c in cs]
+        else:
+            name = "film" if scope == "film" else cs[0].look_group or (self._make_group(cs[0]) if values else "")
+            grades = [self.grades.setdefault(name, {})] if name else []
+        for g in grades:
             if values is None:
-                c.grade = {}
+                g.clear()
                 continue
             for k, v in values.items():
                 if v is None:
-                    c.grade.pop(k, None)
+                    g.pop(k, None)
                 else:
-                    c.grade[k] = copy.deepcopy(v)
+                    g[k] = copy.deepcopy(v)
+        self.grades = {k: g for k, g in self.grades.items() if g}
+
+    def scope_grade(self, cid: str, scope: str = "clip") -> dict:
+        """The colour set at this place for a clip: its own, its group's or the whole film's."""
+        c = self.clip(cid)
+        return c.grade if scope == "clip" else self.grades.get("film" if scope == "film" else c.look_group or "-", {})
+
+    def grade_of(self, c: Clip) -> dict:
+        """What a clip is painted with: its own colour, then its group's, then the film's (an adjustment clip only its
+        own – what lies under it has them already; titles and shapes none)."""
+        if not self.grades or self.media_of(c).generated:
+            return c.grade
+        from . import vgrade
+        return vgrade.chain(c.grade, self.grades.get(c.look_group) if c.look_group else None, self.grades.get("film"))
+
+    def colour_group(self, cid: str) -> list[str]:
+        """The clips that share a group's colour with this one. None yet: the pieces of the same video – the group that
+        the first change makes."""
+        c = self.clip(cid)
+        same = [o for o in self.clips if self.track(o.track).kind == "video" and not self.media_of(o).generated and
+                (o.look_group == c.look_group if c.look_group else o.media == c.media and not o.look_group)]
+        return [o.id for o in same] or [cid]
+
+    def _make_group(self, c: Clip) -> str:
+        used = {o.look_group for o in self.clips} | set(self.grades)
+        name = next(x for x in (a + b for a in ("", *"ABCDEFGH") for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ") if x not in used)
+        for i in self.colour_group(c.id):
+            self.clip(i).look_group = name
+        return name
+
+    def toggle_in_group(self, cid: str, other: str) -> bool:
+        """Clip `other` into this clip's group, or out of it. True: it is in now."""
+        c, o = self.clip(cid), self.clip(other)
+        if self.media_of(o).generated or self.track(o.track).kind != "video":
+            raise EditError("Titles and shapes have no group colour")
+        name = c.look_group or self._make_group(c)
+        o.look_group = "" if o.look_group == name else name
+        return bool(o.look_group)
+
+    def plain_colour(self, ids) -> None:
+        """These clips without any colour (to compare with)."""
+        for i in ids:
+            self.clip(i).grade = {}
+        self.grades = {}
+
+    def gradable(self, c: Clip) -> bool:
+        """Its colour can be changed: a file's picture, or an adjustment clip (Phase 137: it colours what is under it)."""
+        m = self.media_of(c)
+        return not m.generated or m.kind == "adjust"
 
     # ---- smart editing (Phase 56)
     def file_to_timeline(self, c: Clip, f: float) -> float:
@@ -1417,7 +1788,13 @@ class Project:
         self._check_locked({self.clip(i).track for i in mine})
         eps, f = 1e-6, self.frame()
         done = 0.0
-        for a, b in sorted(((self.q(a), self.q(b)) for a, b in ranges), reverse=True):
+        todo = sorted(((self.q(a), self.q(b)) for a, b in ranges), reverse=True)
+        # (30 Dec 2026: a film with 720 pauses took 21 s with the window frozen – every cut looked at every piece. What
+        # lies behind a cut is only moved by the cuts before it: it is laid aside and moved once, at the end.)
+        apart = all(b2 <= a1 + eps for (a1, _b1), (_a2, b2) in zip(todo, todo[1:]))
+        tracks = {self.clip(i).track for i in mine}
+        aside, moved = [], dict.fromkeys(tracks, 0.0)
+        for a, b in todo:
             here = [self.clip(i) for i in mine if any(x.id == i for x in self.clips)]
             lo = min((x.start for x in here), default=0.0)
             hi = max((x.end for x in here), default=0.0)
@@ -1430,9 +1807,24 @@ class Project:
                     mine |= set(self.split(at, cover))
             inside = [x.id for x in self.clips if x.id in mine and x.start >= a - eps and x.end <= b + eps]
             if inside:
+                if ripple:
+                    for i in self.linked(inside):
+                        moved[self.clip(i).track] = moved.get(self.clip(i).track, 0.0) + self.clip(i).dur
                 self.delete(inside, ripple=ripple)
                 mine -= set(inside)
                 done += b - a
+            if apart:
+                rest = [x for x in self.clips if x.track not in tracks or x.start < a - eps]
+                links = {x.link for x in rest if x.link}
+                back = [x for x in self.clips if x.track in tracks and x.start >= a - eps]
+                if not any(x.link in links for x in back) and all(x.end <= a + eps for x in rest if x.track in tracks):
+                    aside += [(x, moved[x.track]) for x in back]
+                    self.clips = rest
+                    mine -= {x.id for x in back}
+        for x, before in aside:
+            if moved[x.track] != before:
+                x.start = self.q(x.start - (moved[x.track] - before))
+            self.clips.append(x)
         return done
 
     def split_at(self, cid: str, times) -> list[str]:
@@ -1485,6 +1877,7 @@ class Project:
                 c.gen["words"] = [[round(max(0.0, float(x) + shift), 3), round(max(0.0, float(y) + shift), 3), str(w)]
                                   for x, y, w in words]
             self.clips.append(c)
+            vcaptions.tie(self, c)                           # 30 Dec 2026: it goes where its moment of the video goes
         return tr.id
 
     def place_montage(self, items: list[dict], tid: str | None = None) -> str:
@@ -1599,7 +1992,7 @@ class Project:
         vis = [c for c in self.clips if self.track(c.track).kind == "video" and not self.track(c.track).muted
                and c.end > a + 1e-6 and c.start < b - 1e-6]
         if any(not c.plain() or (self.media_of(c).kind == "image" and self.media_of(c).rotate) or
-               self.media_of(c).generated or c.trans or c.retimed() or c.grade for c in vis):
+               self.media_of(c).generated or c.trans or c.retimed() or self.grade_of(c) for c in vis):
             return True
         for i, c in enumerate(vis):
             for o in vis[i + 1:]:
@@ -1642,8 +2035,10 @@ class Project:
                 "profile_set": self.profile_set, "zone": self.zone, "master_db": self.master_db,
                 "master_fx": self.master_fx, "proxy_on": self.proxy_on, "proxy_height": self.proxy_height,
                 "proxy_auto": self.proxy_auto, "render_cache": self.render_cache, "quick": self.quick,
-                "media": [asdict(m) for m in self.media.values()],
-                "tracks": [asdict(t) for t in self.tracks], "clips": [asdict(c) for c in self.clips]}
+                "markers": _own(self.markers), "grades": _own(self.grades),
+                "media": [_fields(m) for m in self.media.values()],
+                "tracks": [_fields(t) for t in self.tracks], "clips": [_fields(c) for c in self.clips],
+                "waiting": [_fields(c) for c in self.waiting]}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Project":
@@ -1661,6 +2056,16 @@ class Project:
         p.proxy_auto = bool(d.get("proxy_auto", False))
         p.render_cache = bool(d.get("render_cache", True))
         p.quick = d.get("quick") if isinstance(d.get("quick"), dict) else {}
+        p.grades = {str(k): _own(v) for k, v in (d.get("grades") if isinstance(d.get("grades"), dict) else {}).items()
+                    if isinstance(v, dict) and v}
+        for k in d.get("markers") if isinstance(d.get("markers"), list) else []:
+            try:
+                p.markers.append({"id": str(k.get("id") or _id()), "t": max(0.0, float(k["t"])),
+                                  "name": str(k.get("name") or "")[:80],
+                                  "color": k.get("color") if k.get("color") in MARKER_COLOURS else "blue"})
+            except (TypeError, ValueError, KeyError, AttributeError):
+                pass
+        p.markers.sort(key=lambda k: k["t"])
         fields_m = set(Media.__dataclass_fields__)
         fields_t = set(Track.__dataclass_fields__)
         fields_c = set(Clip.__dataclass_fields__)
@@ -1669,6 +2074,11 @@ class Project:
             p.media[mm.id] = mm
         p.tracks = [Track(**{k: v for k, v in t.items() if k in fields_t}) for t in d.get("tracks") or []]
         p.clips = [Clip(**{k: v for k, v in c.items() if k in fields_c}) for c in d.get("clips") or []]
+        try:                                                    # (30 Dec 2026: captions of a part cut out)
+            p.waiting = [Clip(**{k: _own(v) for k, v in c.items() if k in fields_c}) for c in d.get("waiting") or []
+                         if isinstance(c.get("gen"), dict) and isinstance(c["gen"].get("of"), dict)]
+        except (TypeError, AttributeError):
+            p.waiting = []
         for c in p.clips:                                       # (motion: only known properties, keyframes sorted)
             c.fit = c.fit if c.fit in FITS else "fit"
             c.props = {n: _clamp(n, v) for n, v in (c.props or {}).items() if n in PROPS}
@@ -1692,6 +2102,7 @@ class Project:
             c.reverse, c.blend, c.keep_pitch = bool(c.reverse), bool(c.blend), bool(c.keep_pitch)
             c.ramp = clean_ramp(c.ramp) if not audio else []
             c.grade = c.grade if isinstance(c.grade, dict) and not audio else {}
+            c.look_group = c.look_group if isinstance(c.look_group, str) and not audio else ""
             try:                                                # (Phase 57: sound)
                 c.pan = max(-1.0, min(1.0, float(c.pan or 0.0)))
             except (TypeError, ValueError):
@@ -1723,7 +2134,15 @@ class Project:
         return p
 
     def copy(self) -> "Project":
-        return copy.deepcopy(self)
+        q = object.__new__(Project)
+        for k, v in self.__dict__.items():
+            if k == "media":
+                q.media = {i: _twin(m) for i, m in v.items()}
+            elif k in ("tracks", "clips", "waiting"):
+                q.__dict__[k] = [_twin(x) for x in v]
+            else:
+                q.__dict__[k] = _own(v)
+        return q
 
     def missing(self) -> list[Media]:
         return [m for m in self.media.values() if not m.generated and not os.path.exists(m.path)]
@@ -1742,7 +2161,7 @@ def save(project: Project, path: str) -> str:
     tmp = path + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1)
-    os.replace(tmp, path)
+    into_place(tmp, path)
     project.path = path
     return path
 
@@ -1793,7 +2212,7 @@ def filler(cache: str, kind: str) -> str:
             else:
                 _ffmpeg(["-f", "lavfi", "-i", f"anullsrc=r={SAMPLE_RATE}:cl=stereo", "-t", str(_PROXY_SECONDS),
                          "-c:a", "flac", tmp])
-            os.replace(tmp, out)
+            into_place(tmp, out)
     return out
 
 
@@ -1810,7 +2229,7 @@ def still_proxy(cache: str, path: str) -> str:
             _ffmpeg(["-loop", "1", "-framerate", "1", "-i", path, "-t", str(_PROXY_SECONDS), "-vf",
                      "scale='min(1920,iw)':-2,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
                      "-tune", "stillimage", tmp])
-            os.replace(tmp, out)
+            into_place(tmp, out)
     return out
 
 
@@ -1896,7 +2315,7 @@ def audio_proxy(cache: str, path: str, fsrc: float, fspan: float, rate: float, r
                                       chain) if x)
             _ffmpeg(["-ss", f"{fsrc:.6f}", "-t", f"{fspan:.6f}", "-i", path, "-vn", "-af", af,
                      "-c:a", "flac", tmp], timeout=1800)
-            os.replace(tmp, out)
+            into_place(tmp, out)
     return out
 
 
@@ -2061,7 +2480,7 @@ def _write(path: str, lines: list[str]) -> None:
     tmp = f"{path}.{threading.get_ident()}.part"          # (two preview builds at once never share a file)
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
-    os.replace(tmp, path)
+    into_place(tmp, path)
 
 
 # ------------------------------------------------------------------ export
@@ -2190,7 +2609,10 @@ def export_plan(p: Project, out: str, preset: str = "mp4_h264", quality: str = "
     if tlabels:
         mix = (f"{''.join(tlabels)}amix=inputs={len(tlabels)}:normalize=0:dropout_transition=0" if len(tlabels) > 1
                else f"{tlabels[0]}anull")
-        graph.append(f"{mix},apad,atrim=duration={total:.6f}{',' + mch if mch else ''}[aout]")
+        # (Phase 137: the silence at the end has a length and times of its own. A plain "apad" took its times from the end
+        # of the mix, which FFmpeg 8 now and then gives none – then the silence never ended and the export hung for good)
+        graph.append(f"{mix},apad=whole_dur={total:.6f},asetpts=N/SR/TB,atrim=duration={total:.6f}"
+                     f"{',' + mch if mch else ''}[aout]")
     else:
         graph.append(f"anullsrc=r={SAMPLE_RATE}:cl=stereo,atrim=duration={total:.6f}"
                      f"{',' + mch if mch else ''}[aout]")
@@ -2231,14 +2653,14 @@ def export_plan(p: Project, out: str, preset: str = "mp4_h264", quality: str = "
     return cmd, total
 
 
-def measure_mix(p: Project, zone: tuple | None = None, stop: threading.Event | None = None) -> dict:
+def measure_mix(p: Project, zone: tuple | None = None, stop: threading.Event | None = None, progress=None) -> dict:
     """The loudness of the timeline's mix (or the zone) – loudnorm's values (input_i LUFS, input_tp dBTP …)."""
-    cmd, _total = export_plan(p, os.devnull, preset="wav", zone=zone, master_tail=vaudio.loudnorm_measure())
+    cmd, total = export_plan(p, os.devnull, preset="wav", zone=zone, master_tail=vaudio.loudnorm_measure())
     script = cmd[cmd.index("-/filter_complex") + 1] if "-/filter_complex" in cmd else \
         cmd[cmd.index("-filter_complex_script") + 1]
     cmd = [x for x in cmd[:-1] if x not in ("-progress", "pipe:1")] + ["-f", "null", "-"]
     try:
-        return vaudio.run_measure(cmd, stop)
+        return vaudio.run_measure(cmd, stop, progress=progress, total=total)
     finally:
         try:
             os.remove(script)
@@ -2248,12 +2670,15 @@ def measure_mix(p: Project, zone: tuple | None = None, stop: threading.Event | N
 
 def export(p: Project, out: str, progress=None, stop: threading.Event | None = None, **opts) -> str:
     """Render the timeline (opts: see export_plan; loudness: a LUFS target – the mix is measured first, Phase 57).
-    A temporary file first; `out` appears only when finished."""
+    A temporary file first; `out` appears only when finished. on_step(1 | 2): the loudness is being measured | the file is
+    being written – each counts its progress from 0."""
     from .converter import JobCanceled, _run_ffmpeg
     target = opts.pop("loudness", None)
+    on_step = opts.pop("on_step", None) or (lambda _n: None)
     if target is not None and not isinstance(target, dict):
+        on_step(1)
         try:
-            measured = measure_mix(_playable(p), opts.get("zone"), stop)
+            measured = measure_mix(_playable(p), opts.get("zone"), stop, progress)
         except InterruptedError:
             raise InterruptedError("Stopped") from None
         except vaudio.SoundError as e:
@@ -2277,6 +2702,7 @@ def export(p: Project, out: str, progress=None, stop: threading.Event | None = N
     cmd, total = export_plan(p, tmp, piped=piped, **opts)
     script = cmd[cmd.index("-/filter_complex") + 1] if "-/filter_complex" in cmd else \
         cmd[cmd.index("-filter_complex_script") + 1]
+    on_step(2)
     try:
         if piped:
             w, h = opts.get("size") or (p.width, p.height)
@@ -2285,7 +2711,7 @@ def export(p: Project, out: str, progress=None, stop: threading.Event | None = N
                             stop or threading.Event(), progress or (lambda f: None))
         else:
             _run_ffmpeg(cmd, total, stop or threading.Event(), progress or (lambda f: None))
-        os.replace(tmp, out)
+        into_place(tmp, out)
     except (JobCanceled, InterruptedError):
         raise InterruptedError("Stopped") from None
     finally:
@@ -2343,7 +2769,7 @@ def to_otio(p: Project, name: str = "Timeline") -> dict:
                 "metadata": {"udp": {"gain_db": c.gain_db, "link": c.link, "fit": c.fit, "props": c.props,
                                      "keys": c.keys, "trans": c.trans, "gen": c.gen, "fade_in": c.fade_in,
                                      "fade_out": c.fade_out, "speed": c.speed, "reverse": c.reverse,
-                                     "ramp": c.ramp, "grade": c.grade, "pan": c.pan, "channels": c.channels,
+                                     "ramp": c.ramp, "grade": c.grade, "look_group": c.look_group, "pan": c.pan, "channels": c.channels,
                                      "afx": c.afx, "vol_keys": c.vol_keys, "flow": c.flow}},
                 "effects": ([{"OTIO_SCHEMA": "LinearTimeWarp.1", "name": "", "effect_name": "LinearTimeWarp",
                               "metadata": {"udp": {"ramp": c.ramp}},
@@ -2358,7 +2784,8 @@ def to_otio(p: Project, name: str = "Timeline") -> dict:
                        "kind": "Video" if t.kind == "video" else "Audio", "children": children})
     return {"OTIO_SCHEMA": "Timeline.1", "name": name, "metadata": {"udp": {"width": p.width, "height": p.height,
                                                                             "master_db": p.master_db,
-                                                                            "master_fx": p.master_fx}},
+                                                                            "master_fx": p.master_fx,
+                                                                            "grades": p.grades}},
             "global_start_time": None,
             "tracks": {"OTIO_SCHEMA": "Stack.1", "name": "tracks", "metadata": {}, "effects": [], "markers": [],
                        "enabled": True, "source_range": None, "children": tracks}}

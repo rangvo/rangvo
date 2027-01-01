@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 import pymupdf as fitz
 
+from .pdf_edit import TEXT_ONLY
 from .pdf_tools import PdfError, open_pdf, save
 
 KINDS = {  # kind: (PyMuPDF type, label)
@@ -425,7 +426,7 @@ def find_blanks(doc: fitz.Document, pages: list[int] | None = None) -> list[Fiel
             return not any(r.intersects(t) for t in taken) and not any(r.intersects(f[1]) for f in found)
 
         # 1. underscores / dot leaders typed as text, and ☐ – by the characters' own boxes
-        for block in page.get_text("rawdict")["blocks"]:
+        for block in page.get_text("rawdict", flags=TEXT_ONLY)["blocks"]:
             for line in block.get("lines", []):
                 for span in line["spans"]:
                     chars = span.get("chars", [])

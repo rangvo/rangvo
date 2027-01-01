@@ -19,6 +19,7 @@ from .help_tips import moved_to_help  # Phase 88: the explanations live in Setti
 from .. import vfix, vquick
 from . import ready, theme
 from .bridge import run_in_thread
+from .worktime import WorkTime
 
 # (key, icon, label, what it does) – the tooltips say it in a sentence
 FIXES = [
@@ -52,7 +53,7 @@ WHOLE_SMART = [
     ("clean", "account-voice", "Clean up a talk…", "smart"),
     ("montage", "music", "Music montage…", "smart"),
     ("beats", "music", "Cut on the beat…", "smart"),
-    ("duck", "music-note-off-outline", "Music under voice…", "sound"),
+    ("duck", "music-note-off-outline", "Music + voice…", "sound"),
     ("loudness", "gauge", "Loudness…", "sound"),
 ]
 
@@ -69,14 +70,28 @@ TIPS = {"fillers": "Find “um”, “uh” … in the speech and cut them out (
         "loudness": "Measure the video's loudness and bring it to −14 LUFS (YouTube) or another target"}
 
 
-def _small(icon: str, text: str, fn, tip: str = "") -> QPushButton:
-    b = QPushButton(theme.icon(icon), text.replace("&&", "&"))
-    b.setObjectName("linkButton")
-    b.setCursor(Qt.PointingHandCursor)
-    b.setToolTip(tip)
+def _tile(icon: str, text: str, fn=None) -> QToolButton:
+    """One button of the panel – fixes, Smart tools and the tools for the whole video all look the same (30 Dec 2026, the
+    owner: they looked thrown together – boxes, boxes with a split arrow and underlined words side by side)."""
+    b = QToolButton(objectName="fixButton")
+    b.setIcon(theme.icon(icon))
+    b.setText(text)
+    b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    b.setFixedHeight(34)
+    b.setMinimumWidth(60)
     b.setFocusPolicy(Qt.NoFocus)
-    b.clicked.connect(fn)
+    if fn is not None:
+        b.clicked.connect(fn)
     return b
+
+
+def _grid() -> QGridLayout:
+    g = QGridLayout()
+    g.setSpacing(6)
+    g.setColumnStretch(0, 1)                                     # (two columns, the same width in every group)
+    g.setColumnStretch(1, 1)
+    return g
 
 
 class ClipFixes(QFrame):
@@ -91,20 +106,11 @@ class ClipFixes(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(6)
-        head = QLabel("<b>One-click fixes</b>")
-        lay.addWidget(head)
-        grid = QGridLayout()
-        grid.setSpacing(6)
+        grid = _grid()
         self.buttons: dict[str, QToolButton] = {}
         for k, (key, icon, label, tip) in enumerate(FIXES):
-            b = QToolButton(objectName="fixButton")
-            b.setIcon(theme.icon(icon))
-            b.setText(label)
+            b = _tile(icon, label)
             b.setToolTip(tip)
-            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            b.setMinimumWidth(60)
-            b.setFocusPolicy(Qt.NoFocus)
             if key in ("colour", "steady", "voice", "handheld"):
                 b.setCheckable(True)
             if key in CHOICES:
@@ -125,23 +131,26 @@ class ClipFixes(QFrame):
         self.prog.setRange(0, 100)
         self.prog.setMaximumHeight(12)
         self.prog.setTextVisible(False)
-        self.stop_b = QPushButton(theme.icon("stop"), "Stop")
+        self.prog.setFixedHeight(6)
+        self.stop_b = QPushButton("Stop")
+        self.stop_b.setFocusPolicy(Qt.NoFocus)
         self.stop_b.clicked.connect(self.stop)
         pl.addWidget(self.prog, 1)
         pl.addWidget(self.stop_b)
         self.prog_row.hide()
-        lay.addWidget(self.prog_row)
         self.note = QLabel("", objectName="hint", wordWrap=True)
         self.note.setVisible(False)
         self.note.setText = self._note_text            # (shown only while it has something to say)
         lay.addWidget(self.note)
+        lay.addWidget(self.prog_row)                             # (what is being done, then its bar and Stop)
+        self.work = WorkTime(self, lambda t: (self.note.setText(t), self.ed.say(t)), self.prog)
+        self._last: threading.Event | None = None                # (set when the work before this one has really ended)
         # the Smart tools for this clip – in sight
-        lay.addWidget(QLabel("<b>Smart tools</b>"))
-        sg = QGridLayout()
-        sg.setSpacing(0)
+        lay.addSpacing(4)
+        lay.addWidget(QLabel("Smart tools", objectName="sectionTitle"))
+        sg = _grid()
         for k, (mode, icon, label) in enumerate(CLIP_SMART):
-            sg.addWidget(_small(icon, label, lambda _c=False, md=mode: self.ed.smart(md), ""), k // 2, k % 2,
-                         Qt.AlignLeft)
+            sg.addWidget(_tile(icon, label, lambda _c=False, md=mode: self.ed.smart(md)), k // 2, k % 2)
         lay.addLayout(sg)
         self.refresh()
 
@@ -218,11 +227,23 @@ class ClipFixes(QFrame):
         }[key]
         self._start(key, work[1], stop)
 
+        before, ended = self._last, threading.Event()
+        self._last = ended
+
         def say(text, frac=None):
             from .bridge import ui
-            ui(lambda: self._progress(text, frac))
-        run_in_thread(lambda: work[0](say), lambda res: self._found(key, res, ids),
-                      lambda msg: self._failed(key, msg, stop.is_set()))
+            ui(lambda: self._stop is stop and self._progress(text, frac))
+
+        def do():
+            try:
+                if before is not None:                           # (one that was stopped is still putting its files away)
+                    before.wait(15)
+                return work[0](say)
+            finally:
+                ended.set()
+        # (30 Dec 2026: after Stop nothing of this work is used – with one big clip the cuts were still made)
+        run_in_thread(do, lambda res: self._stop is stop and self._found(key, res, ids),
+                      lambda msg: self._stop is stop and self._failed(key, msg, stop.is_set()))
 
     def _apply(self, fn, done: str) -> bool:
         def safe(pp):
@@ -269,7 +290,10 @@ class ClipFixes(QFrame):
             def cut(pp):
                 out["s"] = vfix.apply_pauses(pp, res)
             if self._apply(cut, "Pauses cut"):
-                self.ed.say(f"Cut {out['s']:.1f} s of pauses – Ctrl+Z puts them back")
+                n = sum(len(r) for r in res["ranges"].values())
+                s = out["s"]
+                long = f"{int(s // 60)} min {int(s % 60)} s" if s >= 60 else f"{s:.1f} s"
+                self.ed.say(f"Cut {n} pause{'s' * (n != 1)} – {long} in all. Ctrl+Z puts them back")
         elif key == "tall":
             if self._apply(lambda pp: vfix.apply_tall(pp, res), ""):
                 p = self.ed.project
@@ -288,31 +312,26 @@ class ClipFixes(QFrame):
     def _start(self, key: str, text: str, stop: threading.Event) -> None:
         self.busy = key
         self._stop = stop
-        self.prog.setValue(0)
         self.prog_row.show()
-        self.note.setText(text)
-        self.ed.say(text)
+        self.work.begin(text)
         self.refresh()
 
     def _progress(self, text, frac) -> None:
-        if not self.busy:
-            return
-        if text:
-            self.note.setText(text)
-            self.ed.say(text)
-        if frac is not None:
-            self.prog.setValue(int(max(0.0, min(1.0, frac)) * 100))
+        if self.busy:
+            self.work.tell(text, frac)
 
     def _end(self) -> None:
         self.busy = ""
         self._stop = None
+        self.work.end()
         self.prog_row.hide()
         self.refresh()
 
     def stop(self) -> None:
+        """At once: the work ends by itself behind it, and nothing it still finds is used."""
         if self._stop is not None:
             self._stop.set()
-            self.note.setText("Stopping…")
+            self._failed(self.busy, "Stopped", True)
 
 
 class ProjectSmart(QFrame):
@@ -323,17 +342,14 @@ class ProjectSmart(QFrame):
         self.ed = editor
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(4)
-        lay.addWidget(QLabel("<b>One-click fixes</b>"))
+        lay.setSpacing(6)
         lay.addWidget(moved_to_help())
-        lay.addSpacing(4)
-        lay.addWidget(QLabel("<b>For the whole video</b>"))
-        g = QGridLayout()
-        g.setSpacing(0)
+        lay.addWidget(QLabel("For the whole video", objectName="sectionTitle"))
+        g = _grid()
         for k, (mode, icon, label, kind) in enumerate(WHOLE_SMART):
-            b = _small(icon, label, lambda _c=False, md=mode, kd=kind: self.whole(md, kd), "")
+            b = _tile(icon, label, lambda _c=False, md=mode, kd=kind: self.whole(md, kd))
             ready.needs(b, lambda: bool(self.ed.project.clips), "Add a video to the timeline first")   # Phase 88
-            g.addWidget(b, k // 2, k % 2, Qt.AlignLeft)
+            g.addWidget(b, k // 2, k % 2)
         lay.addLayout(g)
 
     def whole(self, mode: str, kind: str):

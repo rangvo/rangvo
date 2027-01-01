@@ -24,7 +24,8 @@ async function cfg() {
   return { ...DEFAULTS, ...stored };
 }
 
-const CMD = { "/ping": "ping", "/add": "add", "/grab": "grab", "/show": "show", "/article": "article" };
+const CMD = { "/ping": "ping", "/add": "add", "/grab": "grab", "/show": "show", "/article": "article",
+              "/take": "take" };
 
 async function api(path, body) {
   let reply;
@@ -96,6 +97,7 @@ async function sendLinks(urls, extra = {}) {
     filename: extra.filename || "",
     user_agent: navigator.userAgent,
     kind: extra.kind || null,
+    streams: extra.streams || [],           // (Phase 134: what the page's player loaded, if the page can't be read)
     ask: extra.ask ?? c.ask
   });
   if (!res) notify("Rangvo", "The app didn't answer. Start it (or update it) and try again.");
@@ -109,6 +111,10 @@ ext.downloads.onCreated.addListener(async (item) => {
   const c = await cfg();
   if (!c.enabled || item.byExtensionId === ext.runtime.id) return;
   const url = item.finalUrl || item.url;
+  if (reading.has(item.url) || reading.has(url)) {          // (a page opened only to be read turned out to be a file)
+    try { await ext.downloads.cancel(item.id); await ext.downloads.erase({ id: item.id }); } catch (e) { /* finished already */ }
+    return;
+  }
   if (!/^(https?|ftp):/i.test(url)) return;            // blob:, data:, file: stay in the browser
   if (bypassOnce.has(url) || bypassOnce.has(item.url)) {
     bypassOnce.delete(url); bypassOnce.delete(item.url);
@@ -145,6 +151,8 @@ ext.runtime.onInstalled.addListener(async () => {
   if (old.buttonMode === null && old.videoButton === false) await ext.storage.local.set({ buttonMode: "off" });
   updateVideoButton();
   ext.contextMenus.removeAll(() => {
+    ext.contextMenus.create({ id: "udp-pick", title: "Take exactly this… (point at it)",
+      contexts: ["page", "frame", "link", "video", "audio", "image"] });
     ext.contextMenus.create({ id: "udp-link", title: "Download with Rangvo",
       contexts: ["link", "video", "audio", "image"] });
     ext.contextMenus.create({ id: "udp-selection", title: "Download all links in the selection",
@@ -288,7 +296,7 @@ async function updateVideoButton() {
   try { await ext.scripting.unregisterContentScripts({ ids: ["udp-video"] }); } catch (e) { /* none yet */ }
   if (c.buttonMode === "off") return;
   const pats = sitePatterns(c.sites);
-  const reg = { id: "udp-video", js: ["content.js"], runAt: "document_idle", allFrames: false };
+  const reg = { id: "udp-video", js: ["content.js"], runAt: "document_idle", allFrames: true };   // (134: embedded players too)
   if (c.buttonMode === "allow") {
     if (!pats.length) return;
     reg.matches = pats;
@@ -317,7 +325,9 @@ function linksInSelection() {
 
 ext.contextMenus.onClicked.addListener(async (info, tab) => {
   const pageUrl = (tab && tab.url) || info.pageUrl || "";
-  if (info.menuItemId === "udp-link") {
+  if (info.menuItemId === "udp-pick") {
+    await startPick(tab);
+  } else if (info.menuItemId === "udp-link") {
     const url = info.linkUrl || info.srcUrl;
     if (url && /^(https?|ftp|magnet):/i.test(url)) {
       await sendLinks([url], { referer: pageUrl, ask: true });
@@ -342,7 +352,7 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
     } else {
       // blob/stream player (YouTube, Instagram, …): let yt-dlp handle the page
       await sendLinks([pageUrl], { kind: "media", referer: pageUrl, ask: true,
-                                   cookies: await cookiesFor(pageUrl) });
+                                   cookies: await cookiesFor(pageUrl), streams: await streamsOf(tab) });
     }
   } else if (info.menuItemId === "udp-grab") {
     const res = await grabTab(tab);
@@ -372,11 +382,152 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
+// ------------------------------------------------------------ "Take exactly this" (1.8.0, Phase 142)
+// pick.js is put into the tab only when you ask for it. `token`: the Find Files result the file belongs to.
+const picking = (tabId) => `pick_${tabId}`;
+
+async function putPick(tabId) {
+  // (every frame that lets extensions in: a player embedded from another site has a page of its own)
+  await ext.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["pick.js"] });
+}
+
+async function startPick(tab, from = {}) {
+  if (!tab || tab.id == null) return false;
+  await ext.storage.session.set({ [picking(tab.id)]: { token: from.token || "", app: !!from.app } });
+  try {
+    await putPick(tab.id);
+    return true;
+  } catch (e) {
+    // the browser's own pages and its PDF viewer let nobody in. A tab that IS a file can still be taken: it is the only thing there
+    const file = /^https?:.*\/[^/?#]+\.(pdf|epub|mp4|webm|mp3|png|jpe?g|gif|webp|zip)([?#]|$)/i.test(tab.url || "");
+    if (file) {
+      const name = safeDecode(tab.url.split(/[?#]/)[0].split("/").pop());
+      const r = await takeThing({ kind: "file", url: tab.url, name, frameUrl: tab.url }, tab, 0, false);
+      if (!r.ok) notify("Rangvo", `${r.why} ${r.how}`);
+      return true;
+    }
+    await ext.storage.session.remove(picking(tab.id));
+    notify("Rangvo", "This page can't be read by extensions (a page of the browser itself, or its PDF viewer).");
+    return false;
+  }
+}
+
+async function takeThing(t, tab, frameId, more) {
+  const from = (await ext.storage.session.get(picking(tab.id)))[picking(tab.id)] || {};
+  const video = t.kind === "video";
+  const streams = video ? await streamsOf(tab, frameId) : [];
+  if (video && t.unplayed && !streams.length && !t.src)
+    return { ok: false, why: "Play it for a moment", how: "The page has not loaded the video yet." };
+  const target = t.page || t.src || t.url;
+  const res = await api("/take", {
+    ...t, more: !!more, token: from.token || "", from_app: !!from.app, streams, browser: browserName(),
+    referer: tab.url || t.frameUrl || "", cookies: await cookiesFor(target), cookie_url: target, user_agent: navigator.userAgent
+  });
+  if (res && res.ok) return { ok: true };
+  if (res && res.why) return { ok: false, why: res.why, how: res.how || "" };
+  return { ok: false, why: "Rangvo didn't answer", how: "Start it (or update it) and point again." };
+}
+
+// The first bytes of an answer, never the file: what a link gives, how big it is, whether it wants a login.
+async function lookAt(url) {
+  const ask = async (method) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const r = await fetch(url, { method, credentials: "include", signal: ctrl.signal, redirect: "follow",
+                                   headers: method === "GET" ? { Range: "bytes=0-0" } : {} });
+      const h = (n) => r.headers.get(n) || "";
+      const total = /\/(\d+)$/.exec(h("content-range"));
+      const out = { status: r.status, url: r.url, type: h("content-type").toLowerCase(), disp: h("content-disposition"),
+                    size: total ? +total[1] : r.status === 206 ? 0 : parseInt(h("content-length") || "0", 10) };
+      ctrl.abort();
+      return out;
+    } catch (e) { return null; } finally { clearTimeout(timer); }
+  };
+  let a = await ask("HEAD");
+  if (!a || a.status >= 400 && a.status !== 401) a = await ask("GET") || a;        // (many hosts don't answer HEAD)
+  if (!a) return {};
+  const html = /^(text\/html|application\/xhtml)/.test(a.type) && !/attachment/i.test(a.disp);
+  if (a.status === 401 || (html && a.url !== url && /[/.?=&_-](login|log-in|signin|sign-in|sign_in|auth|accounts?)([/.?=&_-]|$)/i.test(a.url)))
+    return { login: true };
+  if (a.status >= 400) return {};                                    // (the download itself says what the site answered)
+  const star = /filename\*=(?:UTF-8'')?([^;]+)/i.exec(a.disp), plain = /filename="?([^";]+)"?/i.exec(a.disp);
+  return { page: html, size: html ? 0 : a.size, name: star ? safeDecode(star[1].trim()) : plain ? plain[1].trim() : "" };
+}
+
+async function pickMessage(msg, sender) {
+  const tab = sender.tab;
+  if (msg.type === "pick-look") return lookAt(String(msg.url || ""));
+  if (msg.type === "pick-frames") { try { await putPick(tab.id); } catch (e) { /* the page is gone */ } return null; }
+  if (msg.type === "pick-take") return takeThing(msg.thing || {}, tab, sender.frameId || 0, msg.more);
+  if (msg.type === "pick-stop") {
+    await ext.storage.session.remove(picking(tab.id));
+    try { await ext.tabs.sendMessage(tab.id, { type: "pick-off" }); } catch (e) { /* gone */ }
+  }
+  if (msg.type === "pick-here") {                                    // the mouse is in this frame: the outline in the others goes
+    const frames = await ext.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: () => 1 }).catch(() => []);
+    for (const f of frames) if (f.frameId !== sender.frameId)
+      ext.tabs.sendMessage(tab.id, { type: "pick-elsewhere" }, { frameId: f.frameId }).catch(() => {});
+  }
+  return null;
+}
+
+// Asked by the app ("Take exactly this" in the Link Grabber or Find Files): the page's tab comes to the front – the open one
+// if there is one – and pointing begins. Without an address: the tab you looked at last.
+async function pickForApp(m) {
+  const plain = (u) => (u || "").split("#")[0];
+  const url = /^https?:\/\//i.test(m.url || "") ? m.url : "";
+  let tab = null, fresh = false;
+  if (url) tab = (await ext.tabs.query({})).find((t) => plain(t.url) === plain(url)) || null;
+  else {
+    const win = await ext.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
+    if (win) [tab] = await ext.tabs.query({ active: true, windowId: win.id });
+    if (!tab || !/^https?:/i.test(tab.url || "")) return { error: "no page" };
+  }
+  if (tab) await ext.tabs.update(tab.id, { active: true });
+  else { tab = await ext.tabs.create({ url, active: true }); fresh = true; }
+  try { await ext.windows.update(tab.windowId, { focused: true }); } catch (e) { /* the tab is active all the same */ }
+  (async () => {
+    if (fresh) { await waitLoaded(tab.id, 20000); await new Promise((r) => setTimeout(r, 300)); }
+    await startPick(await ext.tabs.get(tab.id), { token: String(m.token || ""), app: true });
+  })().catch(() => {});
+  return { ok: true };
+}
+
 // ------------------------------------------------------------ media sniffer
 // Remembers video/audio streams the page loads (like IDM's "download this video" button).
 function header(headers, name) {
   const h = (headers || []).find(x => x.name.toLowerCase() === name);
   return h ? h.value : "";
+}
+
+// Phase 134: the Referer and Origin the player sent for a stream – many video hosts answer only their own player.
+// They are noted when the request leaves and kept with the stream when its answer comes.
+const sentHeaders = new Map();
+const SENT_EXTRA = ["requestHeaders"];
+if (ext.webRequest.OnSendHeadersOptions && ext.webRequest.OnSendHeadersOptions.EXTRA_HEADERS) SENT_EXTRA.push("extraHeaders");
+ext.webRequest.onSendHeaders.addListener((d) => {
+  if (d.tabId < 0) return;
+  sentHeaders.set(d.requestId, { referer: header(d.requestHeaders, "referer"), origin: header(d.requestHeaders, "origin") });
+  if (sentHeaders.size > 400) sentHeaders.delete(sentHeaders.keys().next().value);
+}, { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object"] }, SENT_EXTRA);
+
+// The streams of one tab, newest first; those of one frame (an embedded player) when it has any of its own.
+async function streamsOf(tab, frameId = 0) {
+  if (!tab || tab.id == null) return [];
+  const key = `media_${tab.id}`;
+  const list = (await ext.storage.session.get(key))[key] || [];
+  const mine = frameId ? list.filter(m => m.frameId === frameId) : [];
+  return (mine.length ? mine : list).map(m => ({ url: m.url, type: m.type, size: m.size, referer: m.referer || "",
+                                                 origin: m.origin || "", title: tab.title || "" }));
+}
+
+// The app asks for the streams of a page that is open in a tab right now.
+async function streamsForPage(url) {
+  const plain = (u) => (u || "").split("#")[0];
+  const out = [];
+  for (const t of await ext.tabs.query({})) if (plain(t.url) === plain(url)) out.push(...await streamsOf(t));
+  return out;
 }
 
 async function addMedia(tabId, entry) {
@@ -399,17 +550,22 @@ ext.webRequest.onResponseStarted.addListener((d) => {
   const len = parseInt(header(d.responseHeaders, "content-length") || "0", 10);
   const manifest = /\.(m3u8|mpd)(\?|$)/i.test(d.url) || /mpegurl|dash\+xml/.test(ct);
   const media = /^(video|audio)\//.test(ct) && (len === 0 || len > 500 * 1024);
+  const sent = sentHeaders.get(d.requestId) || {};
+  sentHeaders.delete(d.requestId);
   if (!manifest && !media) return;
   addMedia(d.tabId, {
     url: d.url,
     type: manifest ? (ct.includes("dash") || /\.mpd/i.test(d.url) ? "DASH stream" : "HLS stream")
                    : ct.split(";")[0],
     size: len || 0,
+    referer: sent.referer || "",
+    origin: sent.origin || "",
+    frameId: d.frameId || 0,
     time: Date.now()
   });
 }, { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object"] }, ["responseHeaders"]);
 
-ext.tabs.onRemoved.addListener((tabId) => ext.storage.session.remove(`media_${tabId}`));
+ext.tabs.onRemoved.addListener((tabId) => ext.storage.session.remove([`media_${tabId}`, picking(tabId)]));
 ext.tabs.onUpdated.addListener((tabId, change) => {
   if (change.url) {
     ext.storage.session.remove(`media_${tabId}`);
@@ -448,6 +604,18 @@ function connectLink() {
       try { port.postMessage({ id: m.id, ...res }); } catch (e) { /* the app went away */ }
       return;
     }
+    if (m && m.cmd === "streams" && m.id != null) {        // (Phase 134: what the player on that page loaded)
+      let found = [];
+      try { if ((await cfg()).shareLogins) found = await streamsForPage(m.url); } catch (e) { /* no such tab */ }
+      try { port.postMessage({ id: m.id, streams: found, user_agent: navigator.userAgent }); } catch (e) { /* gone */ }
+      return;
+    }
+    if (m && m.cmd === "pick" && m.id != null) {           // (1.8.0: "Take exactly this" pressed in the app)
+      let res;
+      try { res = await pickForApp(m); } catch (e) { res = { error: "couldn't open the page" }; }
+      try { port.postMessage({ id: m.id, ...res }); } catch (e) { /* the app went away */ }
+      return;
+    }
     if (!m || m.cmd !== "cookies" || m.id == null) return;
     const c = await cfg();
     const ok = c.shareLogins && /^https?:\/\//i.test(m.url || "");
@@ -474,8 +642,11 @@ function waitLoaded(tabId, ms) {
   });
 }
 
+const reading = new Set();        // the pages being read right now
+
 async function readPageForApp(url) {
   if (!/^https?:\/\//i.test(url || "")) return { error: "not a web page" };
+  reading.add(url);
   const tab = await ext.tabs.create({ url, active: false });
   try {
     await waitLoaded(tab.id, 30000);
@@ -490,6 +661,7 @@ async function readPageForApp(url) {
     return { links, url: now.url || url, title: (now.title || "").slice(0, 300), cookies };
   } finally {
     try { await ext.tabs.remove(tab.id); } catch (e) { /* closed already */ }
+    setTimeout(() => reading.delete(url), 3000);
   }
 }
 
@@ -501,7 +673,12 @@ connectLink();
 // messages from the popup
 ext.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
-    if (msg.type === "ping") reply(await api("/ping"));
+    if (/^pick-/.test(msg.type) && msg.type !== "pick-start") reply(await pickMessage(msg, sender).catch(() => null));
+    else if (msg.type === "pick-start") {
+      const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
+      reply(await startPick(tab));
+    }
+    else if (msg.type === "ping") reply(await api("/ping"));
     else if (msg.type === "send") reply(await sendLinks(msg.urls, msg.extra || {}));
     else if (msg.type === "grab") {
       const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
@@ -509,11 +686,17 @@ ext.runtime.onMessage.addListener((msg, sender, reply) => {
     }
     else if (msg.type === "video") {
       // floating button on a video player
-      const page = msg.page || (sender.tab && sender.tab.url) || "";
+      // (Phase 134: a player embedded from another site – its own page, with the page around it as the referer)
+      const tab = sender.tab || null;
+      const frame = sender.frameId || 0;
+      const top = (tab && tab.url) || "";
+      const page = frame && !/^https?:/i.test(msg.page || "") ? top : (msg.page || top);
+      const from = frame && top ? top : page;
+      const streams = await streamsOf(tab, frame);
       const direct = msg.src && /^https?:/i.test(msg.src) && !/googlevideo\.com|\.m4s(\?|$)/i.test(msg.src)
                      && /\.(mp4|webm|mkv|mov|m4v|mp3|m4a|ogg|m3u8|mpd)(\?|$)/i.test(msg.src);
-      if (direct) reply(await sendLinks([msg.src], { referer: page, ask: true }));
-      else reply(await sendLinks([page], { kind: "media", referer: page, ask: true, cookies: await cookiesFor(page) }));
+      if (direct) reply(await sendLinks([msg.src], { referer: page, ask: true, streams: streams.filter(s => s.url === msg.src) }));
+      else reply(await sendLinks([page], { kind: "media", referer: from, ask: true, cookies: await cookiesFor(page), streams }));
     }
     else reply(null);
   })();

@@ -439,17 +439,30 @@ def loudnorm_apply(target: float, m: dict, sr: int = 48000) -> str:
             f"print_format=summary,aresample={sr}")
 
 
-def run_measure(cmd: list[str], stop=None, timeout: float = 3600) -> dict:
+def run_measure(cmd: list[str], stop=None, timeout: float = 4 * 3600, progress=None, total: float = 0.0) -> dict:
     """Run an FFmpeg command whose sound ends in loudnorm=…print_format=json (to the null output); the values."""
     import threading
     exe = cmd[0]
     if not exe:
         raise SoundError("FFmpeg not found – run setup.bat again")
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                            creationflags=NO_WINDOW)
+    tell = progress is not None and total > 0
+    if tell:
+        cmd = [exe, "-nostats", "-progress", "pipe:1", *cmd[1:]]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE if tell else subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     buf: list[bytes] = []
     t = threading.Thread(target=lambda: buf.append(proc.stderr.read()), daemon=True)
     t.start()
+
+    def follow():
+        for line in proc.stdout:
+            if line.startswith(b"out_time_us="):
+                try:
+                    progress(max(0.0, min(1.0, int(line.split(b"=", 1)[1]) / 1e6 / total)))
+                except ValueError:
+                    pass
+    if tell:
+        threading.Thread(target=follow, daemon=True).start()
     import time
     end = time.time() + timeout
     while proc.poll() is None:

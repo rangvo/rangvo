@@ -33,14 +33,14 @@ def _pdf(path, pages=3, w=595, h=842):
 def test_ctrl_k_is_find_anything_and_find_files_has_a_number():
     from udp import app_keys as ak
     m = ak.keymap({})
-    assert m["app.global_search"] == ["Ctrl+K", "Ctrl+Shift+F"] and m["app.find_files"] == ["Ctrl+9"]
+    assert m["app.global_search"] == ["Ctrl+K", "Ctrl+Shift+F"] and m["app.find_files"] == ["Ctrl+3"]   # (Phase 141: in order)
     seen = {}
     for a, area, *_r in ak.ACTIONS:
         for k in m.get(a, []):
             if area == "app":
                 assert k not in seen, (k, a, seen.get(k))
                 seen[k] = a
-    assert ak.clash(m, "editor.save", "Ctrl+9") == "app.find_files"
+    assert ak.clash(m, "editor.save", "Ctrl+3") == "app.find_files"
 
 
 def test_paper_names():

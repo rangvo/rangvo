@@ -151,7 +151,7 @@ class SequenceDialog(QDialog):
         srow.addStretch(1)
         self.form_box = QVBoxLayout()
         self.note = QLabel("", objectName="hint", wordWrap=True)
-        self.save_b = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save", objectName="primary")
+        self.save_b = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save", objectName="primary")
         self.save_b.clicked.connect(self._save)
         self.use_b = QPushButton(theme.icon("play"), "Use this sequence")
         self.use_b.clicked.connect(self._use)

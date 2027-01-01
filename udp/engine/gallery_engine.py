@@ -297,14 +297,12 @@ class GalleryDownloader:
             args.append("--no-check-certificate")
         if s.proxy:
             args += ["--proxy", s.proxy]
-        cookie_file = None
-        if s.cookies_from_browser:
-            args += ["--cookies-from-browser", s.cookies_from_browser]
-        elif item.cookies_for(item.url):              # (only a login of this gallery's own website – Phase 26)
-            from .media_engine import _cookie_file
-            cookie_file = _cookie_file(item.cookies_for(item.url), item.url)
-            if cookie_file:
-                args += ["-C", cookie_file]
+        # Phase 126: the cookie ladder (the extension's login of this website → the browser's database, this site
+        # only → none) – a locked database (the browser is open) no longer fails the gallery
+        from .media_engine import cookie_ladder
+        cookie_file = cookie_ladder(s, item.url, item).file
+        if cookie_file:
+            args += ["-C", cookie_file]
         limit = self.global_limiter.rate or (item.speed_limit_kbps * 1024)
         if limit:
             args += ["-r", str(int(limit))]

@@ -4,21 +4,26 @@ from __future__ import annotations
 import os
 import threading
 import time
+from dataclasses import replace
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter,
-                               QTabWidget, QToolButton, QVBoxLayout, QWidget)
+                               QStackedWidget, QTabBar, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .help_tips import moved_to_help  # Phase 88: the explanations live in Settings → Help & tips
 from ..config import Settings
-from ..images import INPUT_EXTS, OUTPUTS, POSITIONS, ImageBatch, ImageOptions, preview, run_batch
+from ..images import INPUT_EXTS, LIMITED, OUTPUTS, POSITIONS, ImageBatch, ImageOptions, preview, run_batch
+from ..utils import human_size
+from .empty_note import EmptyNote
+from .steps import Stepwise
 from . import pathlist, ready, theme
 from .bridge import run_in_thread
 
 # Phase 31: each file in the list shows how its conversion went, live
+MODES = ("convert", "enhance")                  # Phase 113: Images → Convert | Enhance
 _STATES = {"waiting": ("clock-outline", "MUTED", "Waiting"), "working": ("progress-clock", "ACCENT", "Converting…"),
            "ok": ("check-circle", "OK", "Converted"), "failed": ("close-circle", "ERR", "Failed"),
            "skipped": ("minus-circle-outline", "MUTED", "Not converted (stopped)")}
@@ -77,9 +82,15 @@ class ImageList(pathlist.ListUndo, QListWidget):
         return [self.item(i).text() for i in range(self.count())]
 
 
-class ImagesPage(QWidget):
-    def __init__(self, settings: Settings, parent=None):
+class ImagesPage(QWidget, Stepwise):
+    not_here = Signal(list, str)                # 30 Dec 2026: dropped files that are no pictures
+
+    def __init__(self, settings: Settings, parent=None, in_steps: bool = False):
         super().__init__(parent)
+        self.start_making(self._make(settings), in_steps)
+
+    def _make(self, settings: Settings):
+        """Phase 141: in small steps (`steps.py`), so the window answers in between."""
         self.s = settings
         self._stop: threading.Event | None = None
         self._batch: ImageBatch | None = None
@@ -107,20 +118,26 @@ class ImagesPage(QWidget):
         row.addStretch()
         left = QFrame(objectName="card")
         ll = QVBoxLayout(left)
-        ll.addWidget(QLabel("Images  (drag files or folders here – JPG, PNG, HEIC, WebP, RAW, PSD, PDF …)"))
+        what = QLabel("Images  (drag files or folders here)")   # (Phase 138: the long line made the page too wide)
+        what.setToolTip("JPG, PNG, HEIC, WebP, RAW, PSD, PDF …")
+        ll.addWidget(what)
         ll.addWidget(self.list, 1)
+        self.empty_note = EmptyNote(self.list, "image-outline", "No images yet – drop some here", "Add images…", b_add.click)
         ll.addLayout(row)
 
+        yield
         # ---- options
         tabs = QTabWidget()
         self.tabs = tabs                                    # (Phase 87: Find anything opens a tab)
         tabs.addTab(self._tab_format(), "Format && size")
         tabs.addTab(self._tab_edit(), "Edit")
+        yield
         tabs.addTab(self._tab_watermark(), "Watermark")
         tabs.addTab(self._tab_output(), "Output")
         self.preview = QLabel("Select an image to see the result", objectName="hint")
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumSize(320, 220)
+        self.preview.setProperty("room", True)              # (Phase 141: pure grey around a picture)
+        self.preview.setMinimumSize(320, 130)                 # (Phase 138: 220 – too high for a 768 screen)
         right = QFrame(objectName="card")
         rl = QVBoxLayout(right)
         rl.addWidget(tabs)
@@ -133,6 +150,16 @@ class ImagesPage(QWidget):
         self.preview_btn.toggled.connect(self._preview_toggled)
         rl.addWidget(self.preview_btn, 0, Qt.AlignLeft)
         rl.addWidget(self.preview, 1)
+        # 30 Dec 2026: the crop frame on the picture – the one of the PDF editor, made when a crop is chosen
+        self.crop_area = QWidget()
+        self.crop_area.setProperty("room", True)
+        self.crop_area.setMinimumSize(320, 130)
+        self.crop_lay = QVBoxLayout(self.crop_area)
+        self.crop_lay.setContentsMargins(0, 0, 0, 0)
+        self.crop_area.hide()
+        rl.addWidget(self.crop_area, 1)
+        self.crop_canvas = None
+        self._frames: dict[str, tuple] = {}                 # path -> (shape, (left, top, right, bottom) 0 to 1)
         self.preview.setVisible(settings.images_preview)
         self._preview_token = 0
         self._preview_path = ""
@@ -142,17 +169,19 @@ class ImagesPage(QWidget):
         split.addWidget(right)
         split.setSizes([430, 620])
 
+        yield
         # ---- run
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.setTextVisible(False)                 # (Phase 141: no "0%" while nothing is converted)
         self.status = QLabel("", objectName="hint")
         self.stop_btn = QPushButton(theme.icon("stop"), "Stop")
         self.stop_btn.clicked.connect(lambda: self._stop and self._stop.set())
         self.stop_btn.setEnabled(False)
         self.open_btn = QPushButton(theme.icon("folder-open-outline"), "Open output folder")
         self.open_btn.clicked.connect(self._open_out)
-        self.start_btn = QPushButton(theme.icon("play", "#ffffff"), "Convert all", objectName="primary")
+        self.start_btn = QPushButton(theme.icon("play", "ON_ACCENT"), "Convert all", objectName="primary")
         self.start_btn.clicked.connect(self._start)
         ready.needs(self.start_btn, lambda: self.list.count() > 0, "Add pictures first")
         ready.needs(self.open_btn, lambda: bool(self.out.text().strip()) or any(
@@ -165,10 +194,36 @@ class ImagesPage(QWidget):
         run.addWidget(self.stop_btn)
         run.addWidget(self.start_btn)
 
+        # Phase 113: Convert | Enhance at the top – Convert is the page as it was; Enhance (the photo enhancer) is made
+        # the first time it is shown (its engine loads nothing until then)
+        self.convert_w = QWidget()
+        cl = QVBoxLayout(self.convert_w)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(split, 1)
+        cl.addLayout(run)
+        self.enhance_w = None
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.convert_w)
+        # the switch looks and sits like the Video page's tabs: beside the page's name in the window's title line
+        # (MainWindow.page moves it there – no extra row, so the page still fits 768 px); alone, on its own row
+        self.mode_bar = QTabBar(objectName="headTabs")
+        self.mode_bar.setDrawBase(False)
+        self.mode_bar.setExpanding(False)
+        self.mode_bar.addTab(theme.icon("image-edit-outline"), "Convert")
+        self.mode_bar.addTab(theme.icon("auto-fix"), "Enhance")
+        self.mode_bar.setTabToolTip(0, "Convert many pictures")
+        self.mode_bar.setTabToolTip(1, "Enhance one photo")
+        self.mode_bar.currentChanged.connect(lambda i: self.show_mode(MODES[i]))
+        self.mode_top = QWidget()
+        top = QHBoxLayout(self.mode_top)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(self.mode_bar)
+        top.addStretch()
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(split, 1)
-        lay.addLayout(run)
+        lay.addWidget(self.mode_top)
+        lay.addWidget(self.stack, 1)
 
         self._ptimer = QTimer(self, singleShot=True, interval=350)
         self._ptimer.timeout.connect(self._render_preview)
@@ -180,6 +235,30 @@ class ImagesPage(QWidget):
         self._exists_timer = QTimer(self, interval=2500)      # files deleted in Explorer leave the list
         self._exists_timer.timeout.connect(self._check_files)
         self._exists_timer.start()
+
+    # ---------------------------------------------------------------- Convert | Enhance (Phase 113)
+    def show_mode(self, key: str):
+        if key == "enhance":
+            if self.enhance_w is None:
+                from .photo_enhance_page import PhotoEnhancePage
+                self.enhance_w = PhotoEnhancePage(self.s)
+                self.stack.addWidget(self.enhance_w)
+            self.stack.setCurrentWidget(self.enhance_w)
+        else:
+            self.stack.setCurrentWidget(self.convert_w)
+        i = MODES.index(key)
+        if self.mode_bar.currentIndex() != i:
+            self.mode_bar.blockSignals(True)
+            try:
+                self.mode_bar.setCurrentIndex(i)
+            finally:
+                self.mode_bar.blockSignals(False)
+
+    def show_enhance(self, path: str = ""):
+        """Images → Enhance, with `path` opened in it (open_file_in_app(path, "images:enhance"))."""
+        self.show_mode("enhance")
+        if path:
+            self.enhance_w.open_path(path)
 
     # ---------------------------------------------------------------- tabs
     def _watch(self, *widgets):
@@ -197,21 +276,29 @@ class ImagesPage(QWidget):
             self.fmt.addItem(label, k)
         self.quality = QSpinBox(minimum=1, maximum=100, value=90, suffix=" %")
         self.resize_mode = QComboBox()
-        for label, v in (("Keep size", ""), ("Fit inside (max width/height)", "fit"), ("Exact size", "exact"),
-                         ("Percent", "percent")):
+        # (30 Dec: "Exact size" pulled a photo out of shape; it cuts what doesn't fit now. A form asks for cm, or for KB)
+        for label, v in (("Keep size", ""), ("Fit inside (max width/height)", "fit"), ("Exact size in pixels", "fill"),
+                         ("Print size in cm", "cm"), ("Exact size, stretched", "exact"), ("Percent", "percent")):
             self.resize_mode.addItem(label, v)
         self.width_ = QSpinBox(minimum=0, maximum=30000, value=1920, suffix=" px W")
         self.height_ = QSpinBox(minimum=0, maximum=30000, value=1080, suffix=" px H")
         self.percent = QSpinBox(minimum=1, maximum=1000, value=50, suffix=" %")
         size = QHBoxLayout()
-        for x in (self.width_, self.height_, self.percent):
+        self.cm_w = QDoubleSpinBox(minimum=0.5, maximum=300, value=3.5, singleStep=0.1, decimals=1, suffix=" cm W")
+        self.cm_h = QDoubleSpinBox(minimum=0.5, maximum=300, value=4.5, singleStep=0.1, decimals=1, suffix=" cm H")
+        for x in (self.width_, self.height_, self.cm_w, self.cm_h, self.percent):
             size.addWidget(x)
+        self.max_kb = QSpinBox(minimum=0, maximum=100000, value=0, singleStep=10, specialValueText="No limit", suffix=" KB")
+        self.max_kb.setToolTip("For forms: 20, 50, 100 KB …")
         self.pdf_one = QCheckBox("PDF: put all images into one PDF")
 
         def mode_changed():
             m = self.resize_mode.currentData()
-            self.width_.setVisible(m in ("fit", "exact"))
-            self.height_.setVisible(m in ("fit", "exact"))
+            self.width_.setVisible(m in ("fit", "fill", "exact"))
+            self.height_.setVisible(m in ("fit", "fill", "exact"))
+            self.cm_w.setVisible(m == "cm")
+            self.cm_h.setVisible(m == "cm")
+            self.max_kb.setEnabled(self.fmt.currentData() in LIMITED)
             self.percent.setVisible(m == "percent")
             self.quality.setEnabled(self.fmt.currentData() in ("jpg", "webp", "avif", "heic"))
             self.pdf_one.setVisible(self.fmt.currentData() == "pdf")
@@ -222,8 +309,9 @@ class ImagesPage(QWidget):
         f.addRow("Quality", self.quality)
         f.addRow("Resize", self.resize_mode)
         f.addRow("", size)
+        f.addRow("Not bigger than", self.max_kb)
         f.addRow("", self.pdf_one)
-        self._watch(self.fmt, self.resize_mode, self.width_, self.height_, self.percent)
+        self._watch(self.fmt, self.resize_mode, self.width_, self.height_, self.cm_w, self.cm_h, self.percent)
         return w
 
     def _tab_edit(self):
@@ -237,21 +325,25 @@ class ImagesPage(QWidget):
         fl.addWidget(self.flip_h)
         fl.addWidget(self.flip_v)
         self.crop = QComboBox()
-        for label, v in (("No crop", ""), ("Square 1:1", "1:1"), ("16:9", "16:9"), ("4:3", "4:3"), ("3:2", "3:2"),
-                         ("9:16 (story)", "9:16"), ("4:5 (portrait post)", "4:5")):
+        for label, v in (("No crop", ""), ("By hand", "hand"), ("Square 1:1", "1:1"), ("16:9", "16:9"), ("4:3", "4:3"),
+                         ("3:4", "3:4"), ("3:2", "3:2"), ("2:3", "2:3"), ("9:16 (story)", "9:16"),
+                         ("4:5 (portrait post)", "4:5"), ("Passport photo 35 × 45", "35:45"), ("A4 upright", "210:297"),
+                         ("A4 sideways", "297:210"), ("ID card", "85.6:54")):
             self.crop.addItem(label, v)
+        self.crop.setToolTip("Drag the frame on the picture")
         self.gray, self.sepia, self.levels = QCheckBox("Black && white"), QCheckBox("Sepia"), QCheckBox("Auto levels")
         fx = QHBoxLayout()
         for c in (self.gray, self.sepia, self.levels):
             fx.addWidget(c)
         self.adj = {}
-        adj = QHBoxLayout()
+        adj = QGridLayout()                                     # (Phase 138: two by two, one row was 710 px wide)
         for key, label in (("brightness", "Bright"), ("contrast", "Contrast"), ("saturation", "Colour"),
                            ("sharpness", "Sharp")):
             s = QDoubleSpinBox(minimum=0.0, maximum=3.0, value=1.0, singleStep=0.1)
             self.adj[key] = s
-            adj.addWidget(QLabel(label))
-            adj.addWidget(s)
+            n = len(self.adj) - 1
+            adj.addWidget(QLabel(label), n // 2, n % 2 * 2)
+            adj.addWidget(s, n // 2, n % 2 * 2 + 1)
         self.orient = QCheckBox("Apply camera rotation (EXIF)")
         self.orient.setChecked(True)
         f.addRow("Rotate", self.rotate)
@@ -326,22 +418,40 @@ class ImagesPage(QWidget):
 
     # --------------------------------------------------------------- options
     def options(self) -> ImageOptions:
+        mode, w, h, dpi = self.resize_mode.currentData(), self.width_.value(), self.height_.value(), self.dpi.value()
+        if mode == "cm":                                   # (printed at 300 dots an inch unless Output says otherwise)
+            mode, dpi = "fill", dpi or 300
+            w, h = (max(1, round(sp.value() / 2.54 * dpi)) for sp in (self.cm_w, self.cm_h))
+        crop = self.crop.currentData()
         return ImageOptions(
-            fmt=self.fmt.currentData(), quality=self.quality.value(),
-            resize_mode=self.resize_mode.currentData(), width=self.width_.value(), height=self.height_.value(),
+            fmt=self.fmt.currentData(), quality=self.quality.value(), max_kb=self.max_kb.value(),
+            resize_mode=mode, width=w, height=h,
             percent=self.percent.value(), rotate=self.rotate.currentData(), flip_h=self.flip_h.isChecked(),
-            flip_v=self.flip_v.isChecked(), crop_aspect=self.crop.currentData(), auto_orient=self.orient.isChecked(),
+            flip_v=self.flip_v.isChecked(), crop_aspect="" if crop == "hand" else crop, auto_orient=self.orient.isChecked(),
+            crop_frames={p: f for p, (c, f) in self._frames.items() if c == crop},
             grayscale=self.gray.isChecked(), sepia=self.sepia.isChecked(), auto_levels=self.levels.isChecked(),
             brightness=self.adj["brightness"].value(), contrast=self.adj["contrast"].value(),
             saturation=self.adj["saturation"].value(), sharpness=self.adj["sharpness"].value(),
             wm_text=self.wm_text.text(), wm_size=self.wm_size.value(), wm_color=self.wm_color.currentData(),
             wm_opacity=self.wm_opacity.value() / 100, wm_pos=self.wm_pos.currentData(),
-            wm_image=self.wm_img.text().strip(), wm_scale=self.wm_scale.value(), dpi=self.dpi.value(),
+            wm_image=self.wm_img.text().strip(), wm_scale=self.wm_scale.value(), dpi=dpi,
             background=self.bg.currentData(), keep_metadata=self.meta.isChecked(),
             pdf_single_file=self.pdf_one.isChecked(), output_dir=self.out.text().strip(),
             suffix=self.suffix.text().strip())
 
     # --------------------------------------------------------------- actions
+    def take_drop(self, files: list[str]) -> None:
+        """Dropped beside the list (30 Dec 2026): pictures join it, in Enhance the first one opens there; the rest is only named."""
+        from ..formats import IMAGE_INPUT_EXTS
+        mine = [f for f in files if os.path.isdir(f) or os.path.splitext(f)[1].lower() in IMAGE_INPUT_EXTS]
+        rest = [f for f in files if f not in mine]
+        if mine and self.enhance_w is not None and self.stack.currentWidget() is self.enhance_w:
+            self.enhance_w.open_path(mine[0])
+        elif mine:
+            self.add_files(mine, select=len(mine) == 1)
+        if rest:
+            self.not_here.emit(rest, "images")
+
     def add_files(self, paths, select: bool = False):
         self.list.add_paths(paths)
         if select and paths:                     # e.g. "Edit / convert image…" from Downloads: show that one
@@ -401,6 +511,8 @@ class ImagesPage(QWidget):
         self._preview_path = ""
         self.preview.setPixmap(QPixmap())
         self.preview.setText(text)
+        self.crop_area.hide()
+        self.preview.setVisible(self.preview_btn.isChecked())
 
     def _check_files(self):
         """Images deleted outside the app are taken off the list (and out of the preview)."""
@@ -425,10 +537,18 @@ class ImagesPage(QWidget):
             return
         self._preview_token += 1
         token, self._preview_path = self._preview_token, path
+        framed = bool(self.crop.currentData())
+        self.crop_area.setVisible(framed)
+        self.preview.setVisible(not framed)
+        if framed:                                         # (the picture before its crop, with the frame on it)
+            o = replace(o, crop_aspect="", crop_frames={}, rotate=0, flip_h=False, flip_v=False, resize_mode="", wm_text="", wm_image="")
 
         def show(png):
             if token != self._preview_token:
                 return                           # another image was picked, or it was removed
+            if framed:
+                self._show_frame(path, png)
+                return
             pm = QPixmap()
             pm.loadFromData(png)
             self.preview.setPixmap(pm.scaled(self.preview.width(), self.preview.height(), Qt.KeepAspectRatio,
@@ -438,6 +558,34 @@ class ImagesPage(QWidget):
             if token == self._preview_token:
                 self.preview.setText(f"Preview failed: {e[:160]}")
         run_in_thread(lambda: preview(path, o), show, fail)
+
+    # ------------------------------------------------------------- the crop frame (30 Dec 2026)
+    def _show_frame(self, path: str, png: bytes) -> None:
+        import pymupdf as fitz
+        if self.crop_canvas is None:
+            from .pdf_page import PdfCanvas
+            self.crop_canvas = PdfCanvas()
+            self.crop_canvas.crop_changed.connect(self._frame_moved)
+            self.crop_lay.addWidget(self.crop_canvas, 0, Qt.AlignCenter)
+        c, shape = self.crop_canvas, self.crop.currentData()
+        doc = fitz.open("png", png)
+        page = fitz.open("pdf", doc.convert_to_pdf())
+        self._crop_doc, r = page, page[0].rect             # (kept: the canvas draws from it)
+        c.show_page(page[0], max(0.02, min((self.crop_area.width() - 12) / r.width, (self.crop_area.height() - 12) / r.height)))
+        ratio = None
+        if shape != "hand":
+            a, b = (float(x) for x in shape.split(":"))
+            ratio = a / b
+        was = self._frames.get(path)
+        f = was[1] if was is not None and was[0] == shape else (0, 0, 1, 1)
+        q = fitz.Rect(f[0] * r.width, f[1] * r.height, f[2] * r.width, f[3] * r.height)
+        c.set_crop([q.tl, q.tr, q.br, q.bl], r, "normal", ratio)
+        self._framed = path
+        c.show()
+
+    def _frame_moved(self) -> None:
+        r, b = self.crop_canvas.crop_rect(), self.crop_canvas.crop_bounds
+        self._frames[self._framed] = (self.crop.currentData(), (r.x0 / b.width, r.y0 / b.height, r.x1 / b.width, r.y1 / b.height))
 
     # ------------------------------------------------------------- converting, with a live tick per file
     def _icon(self, state: str):
@@ -459,6 +607,7 @@ class ImagesPage(QWidget):
         item.setToolTip(tip.replace("<", "‹").replace(">", "›"))      # (never read as rich text)
 
     def _lock(self, on: bool):
+        self.progress.setTextVisible(on)
         self.list.locked = on
         for b in self._list_btns:
             b.setEnabled(not on)
@@ -491,6 +640,12 @@ class ImagesPage(QWidget):
                     self._set_state(it, "skipped")
             ok = sum(1 for it in self._items.values() if it.data(Qt.UserRole) == "ok")
             msg = f"✓ {ok} of {len(b.files)} converted"
+            made = [p for p in b.outputs if os.path.isfile(p)]
+            if len(made) == 1:                               # (a form asks for the size: here it is)
+                msg += " · " + human_size(os.path.getsize(made[0]))
+                offer = getattr(self.window(), "offer_next", None)
+                if offer is not None:
+                    offer(made[0], "saved", ("images",))
             if b.status == "canceled":
                 msg += " (stopped)"
             if b.failed:

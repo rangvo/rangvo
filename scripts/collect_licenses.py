@@ -78,6 +78,13 @@ PROGRAMS = [
      "Tesseract language files (Apache-2.0), llama.cpp (MIT), the AI handwriting models (their model licences, "
      "shown in Settings → AI reader), the speech models (Whisper, converted by SYSTRAN for faster-whisper – MIT), "
      "a newer yt-dlp / gallery-dl from 'Update …'."),
+    ("The photo enhancer's models – downloaded once in Settings → Features & engines (Phase 113)",
+     "BSD-3-Clause ; Apache-2.0 ; MIT",
+     "Real-ESRGAN general-x4v3 / x4plus by Xintao Wang et al. – https://github.com/xinntao/Real-ESRGAN (BSD-3-Clause); "
+     "GFPGAN v1.4 by TencentARC – https://github.com/TencentARC/GFPGAN (Apache-2.0); RetinaFace MobileNetV2 by "
+     "yakhyo – https://github.com/yakhyo/retinaface-pytorch (MIT); the scratch finder of 'Bringing Old Photos Back "
+     "to Life' by Microsoft – https://github.com/microsoft/Bringing-Old-Photos-Back-to-Life (MIT). Converted to "
+     "ONNX unchanged by scripts\\export_photo_models.py; the licence texts are in MODEL-LICENSES.txt beside them."),
     ("The spelling word lists – downloaded when you ask for better suggestions (Phase 91)",
      "MIT (SymSpell) ; the counts: CC BY 3.0", "frequency_dictionary_en_82_765.txt and "
      "frequency_bigramdictionary_en_243_342.txt from SymSpell by Wolf Garbe – https://github.com/wolfgarbe/SymSpell "

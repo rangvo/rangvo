@@ -33,7 +33,8 @@ FADED = 0.45                           # how far a "not yet" control is faded
 
 
 def needs(widget: QWidget, check, why: str) -> QWidget:
-    """Fade `widget` while check() is False; hovering or clicking it says `why`. Returns the widget."""
+    """Fade `widget` while check() is False; hovering or clicking it says `why` (words, or a function
+    that gives them). Returns the widget."""
     for item in _ITEMS:
         if item[0]() is widget:                 # (registered again: the newer condition)
             item[1], item[2] = check, why
@@ -95,7 +96,7 @@ def _apply(w: QWidget, check, why: str) -> bool:
     elif not by_us:
         setattr(w, _OWN, w.toolTip())
     if not ok:
-        tip = why                                # (only what it needs – short; its own tip comes back when ready)
+        tip = why() if callable(why) else why    # (only what it needs – short; its own tip comes back when ready)
         if not by_us:
             setattr(w, _BY_US, True)
             _fade(w, True)
@@ -142,7 +143,7 @@ class _Filter(QObject):
         if item is None or _apply(obj, item[1], item[2]):
             return False                          # (ready after all: the click goes through)
         if t in (QEvent.MouseButtonRelease, QEvent.KeyRelease):
-            QToolTip.showText(obj.mapToGlobal(obj.rect().bottomLeft()), item[2], obj)
+            QToolTip.showText(obj.mapToGlobal(obj.rect().bottomLeft()), obj.toolTip(), obj)
         return True
 
 

@@ -147,6 +147,79 @@ def box_part(pts, f0: float, f1: float) -> tuple:
     return float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))
 
 
+# ------------------------------------------------------------------ spaces the engine left out (Phase 132)
+def _gaps(crop) -> tuple[list[tuple[int, int]], int]:
+    """The blank stretches between the ink of a straightened line, left to right: ([(from, to)], number of columns)."""
+    import cv2
+    import numpy as np
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    h, w = g.shape
+    k = max(3, h // 2) | 1
+    paper = cv2.GaussianBlur(cv2.morphologyEx(g, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)), (0, 0), h / 4)
+    ink = g < 0.72 * paper                                   # (measured against the paper beside it: a photo is shaded)
+    cols = ink[int(h * 0.12):int(h * 0.92)].any(axis=0)       # (not the edges: a neighbour line's tails)
+    edge = np.flatnonzero(np.diff(np.concatenate(([0], cols.astype(np.int8), [0]))))
+    return list(zip(edge[1:-1:2].tolist(), edge[2::2].tolist())), w
+
+
+def word_gaps(gaps: list[tuple[int, int]], height: int) -> list[tuple[int, int]]:
+    """The gaps that are spaces between words – only when the line leaves no doubt: they are clearly wider than every
+    gap between letters. Handwriting and spaced-out headings have no such step: [] = leave the reading alone."""
+    if len(gaps) < 8:
+        return []
+    width = sorted(b - a for a, b in gaps)
+    least = max(2.0 * width[len(width) // 2], 0.16 * height)
+    wide = [g for g in gaps if g[1] - g[0] >= least]
+    rest = [x for x in width if x < least]
+    if not wide or not rest or min(b - a for a, b in wide) < 1.4 * rest[-1]:
+        return []
+    return wide
+
+
+def _cut_at(token: str, gaps, gap, x0: float, x1: float) -> int:
+    """Before which letter of the token this gap stands (0 = can't be told)."""
+    inside = [g for g in gaps if x0 < (g[0] + g[1]) / 2 < x1]
+    if len(inside) + 1 == len(token):                        # every letter stands alone: counted
+        i = inside.index(gap) + 1
+        # (never before a full stop, and never inside an address – "example.com" in letters of one width)
+        address = "@" in token or "/" in token or token.lower().startswith("www.")
+        ok = (token[i].isalnum() or token[i] in "+(") and not (address and token[i - 1] == "." and token[i].islower())
+        return i if ok else 0
+    at = ((gap[0] + gap[1]) / 2 - x0) / max(1.0, x1 - x0) * len(token)
+    near = [i for i in range(1, len(token)) if token[i - 1] in ".,;:!?)" and (token[i].isalnum() or token[i] in "+(")
+            and abs(i - at) <= 2.0 and not (token[i - 1] == "." and token[i].islower())]
+    # (else only after a punctuation mark at that place)
+    return min(near, key=lambda i: abs(i - at)) if near else 0
+
+
+def missing_spaces(img, pts, text: str, words: list[tuple]) -> list[tuple] | None:
+    """The engine sometimes leaves out a space after a full stop, colon or comma ("7781-B.Contact:"). Where the picture
+    shows a word's gap inside a word, the word is divided there. words = [(text, fraction from, to)] of the line;
+    returns [(index of the word, text, from, to)] with the new words – None when nothing is missing."""
+    said = len(text.split())
+    if "".join(text.split()) != "".join(t for t, _a, _b in words) or not any(len(t) > 3 for t in text.split()):
+        return None                                          # (the engine's words aren't this text: left alone)
+    crop = crop_line(img, pts)
+    if crop is None or crop.shape[0] < 8:
+        return None
+    gaps, w = _gaps(crop)
+    wide = word_gaps(gaps, crop.shape[0])
+    if len(wide) + 1 <= said or len(words) > len(wide) + 1:  # (as many gaps as the reading has spaces: all there)
+        return None
+    out = []
+    for n, (word, f0, f1) in enumerate(words):
+        x0, x1, start, left = f0 * w, f1 * w, 0, f0
+        for g in wide:
+            if g[0] < x0 + 0.2 * crop.shape[0] or g[1] > x1 - 0.2 * crop.shape[0]:
+                continue                                     # (the gap beside the word, not inside it)
+            i = _cut_at(word, gaps, g, x0, x1)
+            if i > start:
+                out.append((n, word[start:i], left, g[0] / w))
+                start, left = i, g[1] / w
+        out.append((n, word[start:], left, f1))
+    return out if len(out) > said else None
+
+
 def is_long(pts) -> bool:
     import numpy as np
     p = _order(pts)

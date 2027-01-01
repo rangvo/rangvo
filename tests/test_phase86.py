@@ -249,10 +249,10 @@ def test_steady_from_the_button_and_stop(qapp_85, editor):  # noqa: F811
 
 
 def test_the_smart_tools_are_in_sight(qapp_85, editor):  # noqa: F811
-    from PySide6.QtWidgets import QPushButton
+    from PySide6.QtWidgets import QToolButton            # (30 Dec 2026: one look for every button of the panel – they were links)
     ed = editor
     _pick(qapp_85, ed, "talk.mp4")
-    links = {b.text(): b for b in ed.fixes.findChildren(QPushButton) if b.objectName() == "linkButton"}
+    links = {b.text(): b for b in ed.fixes.findChildren(QToolButton)}
     assert {"Remove “um”s…", "Captions…", "No-voice parts…", "Scene cuts…"} <= set(links)
     links["Scene cuts…"].click()
     qapp_85.processEvents()
@@ -261,7 +261,7 @@ def test_the_smart_tools_are_in_sight(qapp_85, editor):  # noqa: F811
     ed.timeline.set_selection(set())                                 # nothing picked: the whole-video tools
     qapp_85.processEvents()
     assert ed.props.currentIndex() == 0 and ed.proj_smart.isVisible()
-    whole = {b.text(): b for b in ed.proj_smart.findChildren(QPushButton)}
+    whole = {b.text(): b for b in ed.proj_smart.findChildren(QToolButton)}
     whole["Talk → Short…"].click()
     qapp_85.processEvents()
     assert ed._smart_dialog.isVisible() and len(ed.timeline.selected) == len(ed.project.clips)

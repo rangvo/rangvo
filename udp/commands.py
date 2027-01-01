@@ -21,6 +21,10 @@ import difflib
 import re
 from dataclasses import dataclass, field
 
+from . import extra_tab
+
+_TAB = extra_tab.tab()                       # (31 Dec 2026: a page only some copies have)
+
 
 @dataclass
 class Command:
@@ -122,6 +126,9 @@ _C = [
     ("scenes", "Split a video at scene changes", "Video & Audio → Editor → Smart", "movie-open-outline",
      "smart:scenes", "scene detect split scenes shots",
      "Cut a clip wherever the scene changes."),
+    ("mix", "Mix the sound in one click", "Video & Audio → Editor → Sound", "auto-fix",
+     "sound:mix", "mix audio sound one click balance voice music loudness master level auto",
+     "Voices clear and equal, music under them, the right loudness."),
     ("duck", "Turn the music down under speech", "Video & Audio → Editor → Sound", "music-note-off-outline",
      "sound:duck", "duck ducking music lower background music voice over",
      "The music dips while someone speaks."),
@@ -219,6 +226,9 @@ _C = [
     ("redact", "Redact – black out private text", "PDF Tools", "marker", "pdf:redact",
      "redact black out hide private remove sensitive censor",
      "Permanently remove private text and pictures."),
+    ("crop_page", "Crop page – A4, Letter, photo sizes", "PDF Tools → Edit (right-click)", "crop", "pdf:edit",
+     "crop page frame a3 a4 a5 a6 b5 letter legal foolscap passport paper size cut trim picture photo",
+     "Open the PDF or photo, right-click the page, Crop page."),
     ("crop_pdf", "Crop or resize PDF pages", "PDF Tools", "crop", "pdf:pagesetup",
      "crop margins page size a4 letter resize pages white border",
      "Crop, change the paper size, page labels."),
@@ -253,9 +263,7 @@ _C = [
      "copy text screen screenshot text ocr capture grab text",
      "Drag a box around text anywhere on the screen."),
     # ------------------------------------------------------------------ record, watch, read
-    ("record", "Record the screen", "Screen Recorder", "record-rec", "page:recorder",
-     "record screen recorder capture video webcam tutorial screencast",
-     "The screen, an area or a window – with sound and webcam."),
+    *([_TAB.COMMAND] if _TAB else []),
     ("player", "Play a video or music", "Player", "play-circle-outline", "page:player",
      "play player watch video music mp4 mkv media",
      "Play files, links and TV."),

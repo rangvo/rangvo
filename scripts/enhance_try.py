@@ -1,6 +1,6 @@
 """Phase 108 – try the automatic enhancement on your own clips before the screens exist.
 
-    G:\\Coding\\Rangvo\\desktop_app\\.venv\\Scripts\\python.exe scripts\\enhance_try.py <clip> <output folder> [source]
+    .venv\\Scripts\\python.exe scripts\\enhance_try.py <clip> <output folder> [source]
 
 Prints what it found (kind, camera curve, noise), writes "<name> (enhanced).mp4" and "<name> (before-after).png"
 (before on the left) into the output folder. [source] forces a curve: slog3, vlog, clog3, flog, flog2, nlog,

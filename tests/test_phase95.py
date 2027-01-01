@@ -201,7 +201,7 @@ def test_icons_styles_and_pictures_follow_the_skin_without_a_restart(app, settin
     widgets = len(app.allWidgets())                    # (Qt restyles every widget ever shown – also the windows earlier
     took = w.change_skin("Dark")                       #  tests left behind; the app's own part must stay in proportion)
     assert took < 3 + 0.004 * widgets and not told and "Skin changed" in w.statusBar().currentMessage()
-    assert theme.TEXT == "#ececee" and theme.TEXT in colours(b.icon().pixmap(32, 32).toImage())
+    assert theme.TEXT == theme.SKINS["Dark"]["TEXT"] and theme.TEXT in colours(b.icon().pixmap(32, 32).toImage())
     assert theme.MUTED in lab.styleSheet() and theme.PANEL in lab.styleSheet()
     assert theme.ACCENT in colours(pic.pixmap().toImage())
     nav = w.nav_items["downloads"].icon().pixmap(24, 24).toImage()
@@ -286,6 +286,8 @@ def test_settings_never_hides_its_right_side(app, settings):
     from PySide6.QtWidgets import QLabel, QScrollArea
     from udp.gui.settings_dialog import SettingsDialog
     d = SettingsDialog(settings)
+    for i in range(d.sections.count()):                                  # (Phase 140: a section is made when it is opened)
+        d.sections.setCurrentIndex(i)
     areas = d.findChildren(QScrollArea)
     assert areas and all(a.horizontalScrollBarPolicy() == Qt.ScrollBarAsNeeded for a in areas if a.widget())
     long_ones = [lab for lab in d.findChildren(QLabel) if len(lab.text()) > 60 and lab.pixmap().isNull()]

@@ -141,8 +141,9 @@ def test_the_layout_is_remembered(app, make_window, settings):
     lm.detach("grabber", "panel")
     win.show_page("images")
     pump(app)
-    win.setGeometry(QRect(40, 50, win.minimumSizeHint().width(), win.minimumSizeHint().height() + 20))
-    pump(app)
+    for _ in range(2):          # (27 Dec 2026: twice – in a small window the menu folds, Phase 138, and the smallest size
+        win.setGeometry(QRect(40, 50, win.minimumSizeHint().width(), win.minimumSizeHint().height() + 20))    # shrinks)
+        pump(app)
     size1 = win.size()
     win.quit_app()
     saved = settings.window_layout

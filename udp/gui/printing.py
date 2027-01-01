@@ -12,8 +12,12 @@ box, because a preview of hundreds of pages would take long to draw.
 A PDF whose owner forbade printing (Password protect → "stop printing") is not printed – the app says so; open it
 with its owner password (Password protect → Unlock) if it is yours.
 
-Each page is drawn by PyMuPDF at the printer's resolution (at most 300 dpi – sharp, and a page is ~25 MB at most
-while it is drawn) and handed to the printer as a picture.
+Each page is drawn by PyMuPDF at the size it has on the paper (at most 300 dpi there; print_render.py) and handed to
+the printer as a picture.
+
+Phase 131 – the window stays live: pages are drawn by the helper process, the printer is fed by a thread of its own
+(print_job.py, qt_release.py), a printer that only prints black is sent grey pictures, and the preview of heavy pages
+shows its progress.
 
 Phase 60 – exactly which pages: the preview's own bar has **Pages** (all · the current page · odd · even · a list
 like "1-3, 7, 10-"), **Reverse order** and **Pages per sheet** (1 · 2 · 4). The preview shows exactly the sheets that
@@ -30,15 +34,19 @@ from __future__ import annotations
 import re
 
 import pymupdf as fitz
-from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QImage, QPageLayout, QPaintEngine, QPainter, QTransform
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QPageLayout, QPaintEngine, QPainter
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
                                QMessageBox, QProgressDialog, QToolBar, QWidget)
-from PySide6.QtPrintSupport import QPrintDialog, QPrinter, QPrintPreviewDialog, QPrintPreviewWidget
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter, QPrinterInfo, QPrintPreviewDialog, QPrintPreviewWidget
+
+from . import print_job
 
 PREVIEW_MAX = 150                  # longer documents skip the preview
 MAX_DPI = 300
 PREVIEW_DPI = 110
+MANY_PREVIEW = 40                  # (a preview of more pages than this is drawn at PREVIEW_DPI_MANY: less memory)
+PREVIEW_DPI_MANY = 80
 SCALINGS = [("Fit to paper", "fit"), ("Actual size", "actual"), ("Shrink only if too big", "shrink")]
 COLOURS = [("Colour", "colour"), ("Black & white (saves ink)", "gray")]
 PAGE_CHOICES = [("All pages", "all"), ("Current page", "current"), ("Odd pages (1, 3, 5 …)", "odd"),
@@ -149,64 +157,71 @@ def pages_to_print(printer: QPrinter, count: int, current: int) -> list[int]:
     return list(range(count))
 
 
+def layout(printer: QPrinter, pages: list[int], scaling: str = "fit", colour: str = "colour",
+           dpi: int | None = None, per_sheet=1, side: str = "both", reverse: bool = False):
+    """(items, sheet_of, sides, how): items [index, page, x, y, w, h of its place] in printing order, sheet_of[index] =
+    the printed side it is on, the number of sides, and print_render.tiles()'s other arguments."""
+    plan = sheet_plan(pages, per_sheet, side, reverse)
+    per_sheet = 2 if per_sheet == "booklet" else (per_sheet if per_sheet in (1, 2, 4) else 1)
+    res = printer.resolution()
+    dpi = dpi or min(MAX_DPI, res)
+    paint = printer.pageLayout().paintRectPixels(res)
+    sheet = QRectF(0, 0, paint.width(), paint.height())
+    slots = cells(sheet, per_sheet)
+    items, sheet_of = [], []
+    for si, sd in enumerate(plan):
+        for k, pno in enumerate(sd):
+            if pno is None:
+                continue
+            a = slots[k]
+            items.append([len(items), pno, a.x(), a.y(), a.width(), a.height()])
+            sheet_of.append(si)
+    how = {"sheet": (sheet.width(), sheet.height()), "res": res, "scaling": scaling, "per_sheet": per_sheet,
+           "out_scale": min(1.0, dpi / res), "gray": colour == "gray"}
+    return items, sheet_of, len(plan), how
+
+
+def black_only(printer: QPrinter) -> bool:
+    """A printer that prints black only, or set to black & white: grey pictures are enough (a third of the data)."""
+    if printer.outputFormat() == QPrinter.PdfFormat:
+        return False
+    try:
+        if printer.colorMode() == QPrinter.GrayScale:
+            return True
+        return list(QPrinterInfo(printer).supportedColorModes()) == [QPrinter.GrayScale]
+    except Exception:  # noqa: BLE001 – (a driver that doesn't say)
+        return False
+
+
 def render(printer: QPrinter, doc: fitz.Document, pages: list[int], scaling: str = "fit", colour: str = "colour",
-           dpi: int | None = None, progress=None, per_sheet=1, side: str = "both", reverse: bool = False) -> int:
-    """Draw the pages onto the printer (or a preview) – `per_sheet` (1, 2, 4 or "booklet") pages on each sheet.
+           dpi: int | None = None, progress=None, per_sheet=1, side: str = "both", reverse: bool = False,
+           feed=None) -> int:
+    """Draw the pages onto a preview or a PDF file, here and now – `per_sheet` (1, 2, 4 or "booklet") pages on each
+    sheet. A real printer goes through print_job.send. `feed`: pictures drawn before (print_job.Ready).
     Returns how many pages were printed (fewer if cancelled)."""
     painter = QPainter()
     if not painter.begin(printer):
         raise RuntimeError("the printer couldn't be started")
     done = 0
-    plan = sheet_plan(pages, per_sheet, side, reverse)
-    per_sheet = 2 if per_sheet == "booklet" else (per_sheet if per_sheet in (1, 2, 4) else 1)
-    todo = sum(1 for sd in plan for p in sd if p is not None)
     try:
-        res = printer.resolution()
-        dpi = dpi or min(MAX_DPI, res)
-        sheet = printer.pageLayout().paintRectPixels(res)
-        sheet = QRectF(0, 0, sheet.width(), sheet.height())
-        slots = cells(sheet, per_sheet)
-        placed = [(si, k, pno) for si, sd in enumerate(plan) for k, pno in enumerate(sd)]
+        items, sheet_of, sides, how = layout(printer, pages, scaling, colour, dpi, per_sheet, side, reverse)
+        source = feed if feed is not None else print_job.Local(doc, items, how)
         cur = 0
-        for si, k, pno in placed:
-            while cur < si:                                # (a side that is all blank is still a sheet side)
-                printer.newPage()
-                cur += 1
-            if pno is None:
-                continue
-            if progress is not None and not progress(done, todo):
+        while True:
+            got = source.next()
+            if got is print_job.END:
+                while cur < sides - 1:                     # trailing blank sides (a booklet's last back)
+                    printer.newPage()
+                    cur += 1
                 break
-            area = slots[k]
-            if per_sheet > 1:                              # (several on a sheet: each drawn small – less detail)
-                dpi_here = max(72, int(dpi * min(1.0, area.width() / sheet.width() * 1.4)))
-            else:
-                dpi_here = dpi
-            page = doc[pno]
-            pix = page.get_pixmap(dpi=dpi_here, alpha=False,
-                                  colorspace=fitz.csGRAY if colour == "gray" else fitz.csRGB)
-            fmt = QImage.Format_Grayscale8 if pix.n == 1 else QImage.Format_RGB888
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, fmt).copy()
-            w_pt, h_pt = page.rect.width, page.rect.height        # (rotation already applied by MuPDF)
-            if (w_pt > h_pt) != (area.width() > area.height()) and abs(w_pt - h_pt) > 1:
-                img = img.transformed(QTransform().rotate(90))   # auto-rotate to the paper
-                w_pt, h_pt = h_pt, w_pt
-            natural = QSize(int(w_pt / 72 * res), int(h_pt / 72 * res))
-            fit = QSize(natural)
-            fit.scale(area.size().toSize(), Qt.KeepAspectRatio)
-            if per_sheet > 1 or scaling == "fit" or (scaling == "shrink" and (natural.width() > area.width() or
-                                                                              natural.height() > area.height())):
-                size = fit
-            else:
-                size = natural
-            x = area.x() + (area.width() - size.width()) / 2
-            y = area.y() + (area.height() - size.height()) / 2 if (scaling != "actual" or per_sheet > 1) else \
-                area.y()
-            painter.drawImage(QRectF(x, max(area.y(), y), size.width(), size.height()), img)
-            done += 1
-        else:
-            while cur < len(plan) - 1:                     # trailing blank sides (a booklet's last back)
+            index, first, x, y, w, h, img = got
+            if first and progress is not None and not progress(done, len(items)):
+                break
+            while cur < sheet_of[index]:                   # (a side that is all blank is still a sheet side)
                 printer.newPage()
                 cur += 1
+            painter.drawImage(QRectF(x, y, w, h), img)
+            done += 1 if first else 0
     finally:
         painter.end()
     return done
@@ -306,13 +321,22 @@ def print_document(parent, doc: fitz.Document | None, current: int = 0, title: s
     def to_printer(p: QPrinter):
         if p.paintEngine() is not None and p.paintEngine().type() == QPaintEngine.Picture:
             pages = flip(chosen_pages(state["pages"], doc.page_count, current, state["custom"]))
-            render(p, doc, pages, state["scaling"], state["colour"], dpi=PREVIEW_DPI, **extra())
+            dpi = PREVIEW_DPI if len(pages) <= MANY_PREVIEW else PREVIEW_DPI_MANY
+            how = (state["scaling"], state["colour"], dpi)
+            items, _on, _sides, tiles_how = layout(p, pages, *how, **extra())
+            ready = print_job.prepare(parent, doc, items, tiles_how)      # (before the preview's painter starts)
+            render(p, doc, pages, *how, feed=ready, **extra())
             return                                       # (the preview: exactly what will be printed, quickly)
         if state["per_sheet"] == "booklet":
             booklet_printer(p, state["side"])
         pages = chosen(p)
         if not pages:
             QMessageBox.warning(parent, "Print", "Which pages? Type page numbers like 1-3, 7 – or choose All pages.")
+            return
+        colour = "gray" if black_only(p) else state["colour"]
+        if p.outputFormat() != QPrinter.PdfFormat:       # (a printer: the window stays live – Phase 131)
+            items, sheet_of, sides, how = layout(p, pages, state["scaling"], colour, **extra())
+            state["printed"] = print_job.send(parent, p, doc, items, how, sides, sheet_of)
             return
         prog = QProgressDialog("Printing…", "Stop", 0, len(pages), parent)
         prog.setWindowModality(Qt.WindowModal)
@@ -322,7 +346,7 @@ def print_document(parent, doc: fitz.Document | None, current: int = 0, title: s
             prog.setValue(n)
             QApplication.processEvents()
             return not prog.wasCanceled()
-        state["printed"] = render(p, doc, pages, state["scaling"], state["colour"], progress=step, **extra())
+        state["printed"] = render(p, doc, pages, state["scaling"], colour, progress=step, **extra())
         prog.setValue(len(pages))
 
     if doc.page_count > PREVIEW_MAX:

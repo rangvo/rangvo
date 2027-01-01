@@ -224,7 +224,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         path = self.path.rstrip("/")
         api: LocalServer = self.server.api  # type: ignore[attr-defined]
-        cmd = {"/add": "add", "/grab": "grab", "/show": "show"}.get(path)
+        cmd = {"/add": "add", "/grab": "grab", "/show": "show", "/take": "take"}.get(path)
         if not cmd:
             self._send(404, {"error": "not found"}, origin)
             return
@@ -277,7 +277,7 @@ def _folder(value) -> str:
 
 class LocalServer:
     def __init__(self, port: int, bridge=None, manager=None,
-                 on_add=None, on_grab=None, on_show=None, settings=None):
+                 on_add=None, on_grab=None, on_show=None, settings=None, on_take=None):
         self.port = port
         self.settings = settings
         # the old extension routes on the HTTP port: only when that switch is on (always without settings – tests)
@@ -287,7 +287,7 @@ class LocalServer:
         self.browsers = BrowserLinks()          # extensions that stay connected (logins for links added in the app)
         self.bridge = bridge
         self.manager = manager
-        self._on_add, self._on_grab, self._on_show = on_add, on_grab, on_show
+        self._on_add, self._on_grab, self._on_show, self._on_take = on_add, on_grab, on_show, on_take
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
 
@@ -304,6 +304,9 @@ class LocalServer:
                     return {"error": "no valid links", "status": 400}
                 if msg.get("_trusted") and self.manager is not None and not req["ask"]:
                     return self._add_now(req)
+                if not msg.get("_trusted") and self.manager is not None and \
+                        self.manager.offer_link(req, self.on_add):   # (Phase 134: a download waits for this link)
+                    return {"ok": True, "count": 1}
                 self.on_add(req)
                 return {"ok": True, "count": len(req["urls"])}
             if cmd in ("list", "status", "pause", "resume", "remove", "queue", "queues"):
@@ -320,6 +323,14 @@ class LocalServer:
                 links = [x for x in links if _valid_url(x)][:5000] if isinstance(links, list) else []
                 self.on_grab({"url": url, "cookies": str(msg.get("cookies", ""))[:20000],
                               "links": links, "images": bool(msg.get("images"))})
+                return {"ok": True}
+            if cmd == "take":                              # Phase 142: the one thing pointed at in the browser
+                from . import take
+                req = take.clean(msg)
+                if req is None:
+                    return {"error": "bad url", "why": "No file here", "how": "Point at a file, a picture or a video.",
+                            "status": 400}
+                self.on_take(req)
                 return {"ok": True}
             if cmd == "show":
                 self.on_show()
@@ -371,9 +382,9 @@ class LocalServer:
         ids = []
         for u in req["urls"]:
             item = m.add(u, kind=req["kind"], referer=req["referer"], cookies=req["cookies"],
-                         cookie_url=req["cookie_url"],
+                         cookie_url=req["cookie_url"], streams=req["streams"],
                          user_agent=req["user_agent"], filename=req["filename"] or None,
-                         save_dir=req["folder"] or None, queue=queue, start_now=bool(start))
+                         save_dir=req["folder"] or None, queue=queue, start_now=bool(start), again=True)
             ids.append(item.id)
         return {"ok": True, "count": len(ids), "ids": ids}
 
@@ -433,6 +444,12 @@ class LocalServer:
         elif self.bridge is not None:
             self.bridge.grab_request.emit(req)
 
+    def on_take(self, req: dict):
+        if self._on_take:
+            self._on_take(req)
+        elif self.bridge is not None:
+            self.bridge.take_request.emit(req)
+
     def on_show(self):
         if self._on_show:
             self._on_show()
@@ -441,6 +458,7 @@ class LocalServer:
 
     @staticmethod
     def clean_add(body: dict) -> dict:
+        from . import streams
         from .utils import extract_urls, sanitize_filename
         urls = body.get("urls") or ([body["url"]] if body.get("url") else [])
         if body.get("text"):
@@ -462,6 +480,7 @@ class LocalServer:
                                           "")[:300] if body.get("filename") else "",
             "user_agent": str(body.get("user_agent", ""))[:1000],
             "kind": kind,
+            "streams": streams.clean(body.get("streams")),        # (Phase 134: what the page's player loaded)
             "ask": bool(body.get("ask", True)),
             # (trusted doors only – the automation API and the command line; an absolute folder)
             "folder": _folder(body.get("folder")) if body.get("_trusted") else "",

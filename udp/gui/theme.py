@@ -12,40 +12,47 @@ it; a name it doesn't have falls back to Material Design), and more room: bigger
 lists. CANVAS is the colour around a document page."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QIcon, QIconEngine, QPalette
+import contextlib
+
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt
+from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QComboBox, QStyledItemDelegate
 
 # ---------------------------------------------------------------- skins
 # Each skin is a palette; the style sheet below is built from it. The skin is chosen before any
 # window is created (Settings → General → Skin), so every page picks it up.
 SKINS: dict[str, dict[str, str]] = {
-    # Phase 67 – the default: white work areas on a cool off-white, one deep-indigo accent
-    "Clean": dict(ACCENT="#4f46e5", ACCENT_2="#6366f1", BG="#f1f3f5", PANEL="#ffffff", PANEL_2="#f8f9fa",
-                  BORDER="#e2e6eb", TEXT="#1f2937", MUTED="#5c6370", ALT="#fafbfc", SELECT="#eef0fd",
-                  SELECT_2="#e4e7fb", SEL_TEXT="#312e81", INDICATOR="#b6bdc8", DISABLED="#a3a9b4",
-                  NAV_BG="#f8f9fa", NAV_TEXT="#1f2937", NAV_MUTED="#5c6370", NAV_SELECT="#e8eafd",
-                  NAV_SEL_TEXT="#312e81", NAV_HOVER="#eef0f3", NAV_BORDER="#e2e6eb", CANVAS="#e9edf2"),
-    # Phase 95 – a designer's dark (the owner: "doesn't look like a professional graphic designer's dark mode"):
-    # neutral graphite greys in clear steps, no blue cast – the canvas darkest, then the side bar, the window, the
-    # panels, raised controls – like Adobe's and DaVinci's dark; text 14:1, muted 6.8:1 on the panels
-    "Dark": dict(ACCENT="#6c6ff2", ACCENT_2="#8b8ef7", BG="#1c1c1e", PANEL="#242427", PANEL_2="#2c2c30",
-                 BORDER="#3a3a3f", TEXT="#ececee", MUTED="#a5a5ad", ALT="#212124", SELECT="#2e2f52",
-                 SELECT_2="#383a66", SEL_TEXT="#ffffff", INDICATOR="#5a5a62", DISABLED="#68686f",
-                 NAV_BG="#161618", NAV_TEXT="#e6e6e9", NAV_MUTED="#9d9da6", NAV_SELECT="#2c2d50",
-                 NAV_SEL_TEXT="#ffffff", NAV_HOVER="#202023", NAV_BORDER="#232326", CANVAS="#121214"),
+    # Phase 141 – neutral greys, no colour cast; the main button is near-black on light and near-white on dark (as
+    # Vercel's Geist, Linear and GitLab do in 2026). ACCENT is a hair off TEXT on purpose: icons and reskin_styles
+    # find a token by its value. Measured in tests/test_phase141.py.
+    "Clean": dict(ACCENT="#1b1b1b", ACCENT_2="#3a3a39", ON_ACCENT="#fefefe", BG="#f6f6f5", PANEL="#ffffff",
+                  PANEL_2="#f2f2f0", BORDER="#e4e4e2", TEXT="#1c1c1c", MUTED="#62625f", ALT="#fafaf9", SELECT="#e9e9e7",
+                  SELECT_2="#e0e0dd", SEL_TEXT="#1d1d1d", INDICATOR="#8a8a87", DISABLED="#a2a29f", BAR="#c6c6c3",
+                  NAV_BG="#f5f5f4", NAV_TEXT="#1c1c1c", NAV_MUTED="#62625f", NAV_SELECT="#e8e8e6",
+                  NAV_SEL_TEXT="#1c1c1c", NAV_HOVER="#eeeeec", NAV_BORDER="#e4e4e2", CANVAS="#ebebea",
+                  MARK="#1f6feb", OK="#1b7f4d", WARN="#8f5b00", ERR="#c4302b",
+                  MEDIA_BG="#ececec", MEDIA_PANEL="#fbfbfb", MEDIA_PANEL_2="#f3f3f3", MEDIA_BORDER="#d9d9d9"),
+    "Dark": dict(ACCENT="#ededed", ACCENT_2="#fdfdfd", ON_ACCENT="#171717", BG="#161616", PANEL="#1f1f1f",
+                 PANEL_2="#282828", BORDER="#333333", TEXT="#ececec", MUTED="#a3a3a3", ALT="#1c1c1c", SELECT="#2e2e2e",
+                 SELECT_2="#3a3a3a", SEL_TEXT="#ffffff", INDICATOR="#7c7c7c", DISABLED="#6e6e6e", BAR="#555555",
+                 NAV_BG="#131313", NAV_TEXT="#e6e6e6", NAV_MUTED="#9d9d9d", NAV_SELECT="#2d2d2d",
+                 NAV_SEL_TEXT="#fefefe", NAV_HOVER="#212121", NAV_BORDER="#262626", CANVAS="#101010",
+                 MARK="#3b82f6", OK="#34c38f", WARN="#f1b44c", ERR="#f46a6a",
+                 MEDIA_BG="#151515", MEDIA_PANEL="#1e1e1e", MEDIA_PANEL_2="#272727", MEDIA_BORDER="#343434"),
     # Phase 46 – contrast checked (WCAG AA): text 13:1, muted 5:1, white on accent 5.4:1, side bar 10.8:1
-    "Paper": dict(ACCENT="#a8502f", ACCENT_2="#c06a43", BG="#f4efe6", PANEL="#fbf8f2", PANEL_2="#efe7da",
+    "Paper": dict(ACCENT="#a8502f", ACCENT_2="#944325", BG="#f4efe6", PANEL="#fbf8f2", PANEL_2="#efe7da",
                   BORDER="#e0d5c4", TEXT="#2b2620", MUTED="#6f6456", ALT="#f7f2ea", SELECT="#f0dccf",
-                  SELECT_2="#ead2c2", SEL_TEXT="#3a1d10", INDICATOR="#b3a796", DISABLED="#b0a594",
+                  SELECT_2="#ead2c2", SEL_TEXT="#3a1d10", INDICATOR="#8b7f6e", DISABLED="#b0a594",
                   NAV_BG="#2c2f33", NAV_TEXT="#ece6dc", NAV_MUTED="#a29c92", NAV_SELECT="#a8502f",
-                  NAV_SEL_TEXT="#ffffff", NAV_HOVER="#383c41", NAV_BORDER="#2c2f33", TITLE_FONT="SERIF"),
+                  NAV_SEL_TEXT="#ffffff", NAV_HOVER="#383c41", NAV_BORDER="#2c2f33", TITLE_FONT="SERIF",
+                  ON_ACCENT="#fefefe", BAR="#dba98f", MARK="#a8502f", OK="#1b7f4d", WARN="#8f5b00", ERR="#b92d28",
+                  MEDIA_BG="#ececec", MEDIA_PANEL="#fbfbfb", MEDIA_PANEL_2="#f3f3f3", MEDIA_BORDER="#d9d9d9"),
 }
 SERIF = "'Georgia', 'Cambria', 'Times New Roman', serif"
 SANS = "'Inter', 'Segoe UI', sans-serif"
 SKIN = "Clean"
 ACCENT = ACCENT_2 = BG = PANEL = PANEL_2 = BORDER = TEXT = MUTED = ALT = SELECT = SELECT_2 = SEL_TEXT = ""
-INDICATOR = DISABLED = CANVAS = ""
+INDICATOR = DISABLED = CANVAS = ON_ACCENT = BAR = MARK = MEDIA_BG = MEDIA_PANEL = MEDIA_PANEL_2 = MEDIA_BORDER = ""
 NAV_BG = NAV_TEXT = NAV_MUTED = NAV_SELECT = NAV_SEL_TEXT = NAV_HOVER = NAV_BORDER = TITLE_FONT = ""
 OK = "#34c38f"
 WARN = "#f1b44c"
@@ -75,7 +82,7 @@ def set_skin(name: str) -> str:
     globals()["SLIDER_RING"] = _mix(pal["BORDER"], pal["MUTED"], 0.3)    # (Phase 94: a slider's round handle)
     globals()["BG_IS_LIGHT"] = QColor(pal["BG"]).lightness() > 128
     STATUS_COLORS.update({"downloading": ACCENT, "processing": ACCENT_2, "running": ACCENT,
-                          "queued": MUTED, "canceled": MUTED})
+                          "queued": MUTED, "canceled": MUTED, "completed": OK, "failed": ERR, "paused": WARN})
     return SKIN
 
 
@@ -125,7 +132,7 @@ QListWidget#sidebar {{ background: {PANEL}; border: none; border-right: 1px soli
 QListWidget#sidebar::item {{ padding: 7px 12px; border-radius: 6px; margin: 1px 6px; }}
 QListWidget#sidebar::item:selected {{ background: {SELECT}; color: {SEL_TEXT}; }}
 QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTimeEdit {{ background: {PANEL_2}; border: 1px solid {BORDER};
-    border-radius: 8px; padding: 6px 10px; selection-background-color: {ACCENT}; }}
+    border-radius: 8px; padding: 6px 10px; selection-background-color: {ACCENT}; selection-color: {ON_ACCENT}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {ACCENT}; }}
 QComboBox {{ combobox-popup: 0; }}   /* Phase 99: the list drops down under the box (not over it, up past the window) */
 QComboBox QAbstractItemView {{ padding: 4px; border: 1px solid {BORDER}; border-radius: 8px; background: {PANEL}; outline: 0; }}
@@ -151,16 +158,19 @@ QRadioButton::indicator:checked {{ border: 1px solid {ACCENT}; background: qradi
     fx:0.5, fy:0.5, stop:0 {ACCENT}, stop:0.45 {ACCENT}, stop:0.55 {PANEL_2}, stop:1 {PANEL_2}); }}
 QTableWidget::indicator {{ width: 16px; height: 16px; border: 1px solid {INDICATOR}; border-radius: 4px; background: {PANEL_2}; }}
 QTableWidget::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url(@CHECK@); }}
+QListView::indicator, QTreeView::indicator {{ width: 12px; height: 12px; border: 1px solid {INDICATOR}; border-radius: 3px; background: {PANEL_2}; }}
+QListView::indicator:checked, QTreeView::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url(@CHECK@); }}
 QPushButton {{ background: {PANEL_2}; border: 1px solid {BORDER}; border-radius: 8px; padding: 7px 16px; }}
 QPushButton:hover {{ border-color: {ACCENT}; }}
+QPushButton:pressed {{ background: {SELECT_2}; }}
 QPushButton:disabled {{ color: {DISABLED}; }}
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled, QRadioButton:disabled, QCheckBox:disabled {{ color: {DISABLED}; }}   /* Phase 101: a box that doesn't apply looks it */
-QPushButton#primary {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {ACCENT}, stop:1 {ACCENT_2}); border: none; color: white; font-weight: 600; }}
-QPushButton#primary:hover {{ background: {ACCENT}; }}
+QPushButton#primary {{ background: {ACCENT}; border: none; color: {ON_ACCENT}; font-weight: 600; }}
+QPushButton#primary:hover, QPushButton#primary:pressed {{ background: {ACCENT_2}; }}
 QPushButton#primary:disabled {{ background: {PANEL_2}; border: 1px solid {BORDER}; color: {DISABLED}; }}
 QPushButton#danger {{ color: {ERR}; }}
-QProgressBar {{ background: {PANEL_2}; border: none; border-radius: 5px; text-align: center; height: 14px; color: white; }}
-QProgressBar::chunk {{ border-radius: 5px; background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {ACCENT}, stop:1 {ACCENT_2}); }}
+QProgressBar {{ background: {PANEL_2}; border: none; border-radius: 5px; text-align: center; height: 14px; color: {TEXT}; }}
+QProgressBar::chunk {{ border-radius: 5px; background: {BAR}; }}
 QStatusBar {{ background: {PANEL}; border-top: 1px solid {BORDER}; color: {MUTED}; }}
 QGroupBox {{ border: 1px solid {BORDER}; border-radius: 8px; margin-top: 12px; padding-top: 8px; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {MUTED}; }}
@@ -190,7 +200,7 @@ QSlider::handle:horizontal:pressed, QSlider::handle:vertical:pressed {{ image: u
 QSlider::sub-page:horizontal:disabled, QSlider::add-page:vertical:disabled {{ background: {MUTED}; }}
 QSlider::handle:horizontal:disabled, QSlider::handle:vertical:disabled {{ image: url(@KNOB_OFF@); }}
 QLabel#hint {{ color: {MUTED}; }}
-QToolButton#chip {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 14px; padding: 3px 10px; color: {MUTED}; }}
+QToolButton#chip {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 13px; min-height: 20px; padding: 3px 10px; color: {MUTED}; }}   /* Phase 141: a radius over half the height is ignored – they were square */
 QToolButton#chip:checked {{ background: {SELECT}; border-color: {ACCENT}; color: {SEL_TEXT}; }}
 QToolButton#chip:hover {{ border-color: {ACCENT}; }}
 QListWidget#mainNav {{ background: {NAV_BG}; border: none; border-right: 1px solid {NAV_BORDER}; border-radius: 0; padding: 8px 6px; outline: 0; }}
@@ -236,7 +246,7 @@ QToolButton#fixButton[popupMode="1"] {{ padding-right: 18px; }}
 QToolButton#fixButton::menu-button {{ border: none; border-left: 1px solid {BORDER}; width: 16px; }}
 QTabWidget#sideTabs QTabBar::tab {{ padding: 7px 7px; }}
 QListWidget#toolList::item:selected {{ background: {SELECT}; color: {SEL_TEXT}; }}
-QListWidget#pageList::item {{ border: 2px solid transparent; border-radius: 6px; padding: 2px; }}
+QListWidget#pageList::item {{ border: 2px solid transparent; border-radius: 6px; padding: 2px; margin: 0 5px; }}
 QListWidget#pageList::item:selected {{ background: {SELECT}; border: 2px solid {ACCENT}; color: {SEL_TEXT}; }}
 QListWidget#pageList::item:hover:!selected {{ border: 2px solid {PANEL_2}; }}
 QListWidget#toolList::item:hover:!selected {{ background: {PANEL_2}; }}
@@ -259,10 +269,10 @@ QLabel#factLabel {{ font-weight: 600; }}
 QLabel#chip {{ background: {PANEL_2}; border: 1px solid {BORDER}; border-radius: 9px; padding: 1px 8px; color: {MUTED};
     font-size: 8.5pt; }}
 QPushButton#inkPill {{ background: {TEXT}; color: {BG}; border: none; border-radius: 15px; padding: 8px 22px; min-height: 18px; font-weight: 600; }}
-QPushButton#inkPill:hover {{ background: {ACCENT}; color: white; }}
-QPushButton#accentPill {{ background: {ACCENT}; color: white; border: none; border-radius: 15px; padding: 8px 22px; min-height: 18px; font-weight: 600; }}
+QPushButton#inkPill:hover {{ background: {ACCENT}; color: {ON_ACCENT}; }}
+QPushButton#accentPill {{ background: {ACCENT}; color: {ON_ACCENT}; border: none; border-radius: 15px; padding: 8px 22px; min-height: 18px; font-weight: 600; }}
 QPushButton#accentPill:hover {{ background: {ACCENT_2}; }}
-QPushButton#linkButton {{ background: transparent; border: none; color: {ACCENT}; padding: 2px 4px; }}
+QPushButton#linkButton {{ background: transparent; border: none; color: {ACCENT}; padding: 2px 4px; text-decoration: underline; }}
 QPushButton#linkButton:hover {{ text-decoration: underline; }}
 QToolButton#roundTool {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 17px; padding: 7px; }}
 QToolButton#roundTool:hover {{ border-color: {ACCENT}; }}
@@ -295,13 +305,14 @@ QFrame#libPage {{ background: {PANEL}; border: none; }}
 QListWidget#libList {{ border: none; background: transparent; }}
 QListWidget#libList::item {{ padding: 6px 6px; border-radius: 6px; }}
 QListWidget#libList::item:hover:!selected {{ background: {PANEL_2}; }}
+QDoubleSpinBox#slideNumber {{ border-radius: 6px; padding: 2px 5px; }}   /* 30 Dec 2026: the number of a slider – low and narrow */
 QLabel#sectionTitle {{ font-weight: 600; }}
 QToolButton#sectionHead {{ border: none; background: transparent; padding: 7px 2px; font-weight: 600; text-align: left; }}
 QToolButton#sectionHead:hover {{ color: {ACCENT}; background: transparent; }}
 QToolButton#sectionHead:checked {{ background: transparent; }}
 QFrame#sectionLine {{ background: {BORDER}; border: none; }}
 QFrame#sectionBody {{ background: transparent; border: none; }}
-QToolButton#linkButton {{ border: none; background: transparent; color: {ACCENT}; padding: 2px 4px; font-weight: 600; }}
+QToolButton#linkButton {{ border: none; background: transparent; color: {ACCENT}; padding: 2px 4px; font-weight: 600; text-decoration: underline; }}
 QToolButton#linkButton::menu-indicator {{ image: none; width: 0px; }}
 QLabel#badge {{ background: {SELECT}; color: {SEL_TEXT}; border-radius: 8px; padding: 1px 7px; font-size: 8.5pt; }}
 QPushButton#onClipName {{ background: transparent; border: none; text-align: left; padding: 3px 2px; }}
@@ -328,7 +339,24 @@ QToolButton#playMain:hover {{ background: {ACCENT_2}; }}
 QPushButton#plainMenu::menu-indicator {{ image: none; width: 0px; }}
 QFrame#infoBar {{ background: {SELECT}; border: none; border-bottom: 1px solid {BORDER}; }}
 QFrame#infoBar QLabel {{ color: {SEL_TEXT}; background: transparent; }}
-QLabel#betaPill, QFrame#infoBar QLabel#betaPill {{ background: {ACCENT}; color: #ffffff; border-radius: 7px; padding: 1px 7px; font-size: 9px; font-weight: 700; }}
+/* Phase 141: around a video or photo a pure grey (R = G = B) in every skin – a tint there shifts how colours look */
+QWidget#mediaRoom {{ background: {MEDIA_BG}; }}
+QWidget#mediaRoom QFrame#wsDock, QWidget#mediaRoom QFrame#card {{ background: {MEDIA_PANEL}; border-color: {MEDIA_BORDER}; }}
+QWidget#mediaRoom QFrame#wsBar {{ background: {MEDIA_PANEL_2}; border-color: {MEDIA_BORDER}; }}
+QWidget#mediaRoom QPushButton, QWidget#mediaRoom QComboBox, QWidget#mediaRoom QSpinBox, QWidget#mediaRoom QDoubleSpinBox,
+QWidget#mediaRoom QLineEdit {{ background: {MEDIA_PANEL_2}; border-color: {MEDIA_BORDER}; }}
+QWidget#mediaRoom QPushButton#primary {{ background: {ACCENT}; }}
+QWidget#mediaRoom QPushButton#primary:disabled {{ background: {MEDIA_PANEL_2}; }}
+QWidget#mediaRoom QPushButton#linkButton, QWidget#mediaRoom QPushButton#onClipName {{ background: transparent; border: none; }}
+QWidget#mediaRoom QToolButton:checked, QWidget#mediaRoom QToolButton:pressed {{ background: {MEDIA_BORDER}; border-color: {MEDIA_BORDER}; }}
+QWidget#mediaRoom QFrame#libRail {{ background: {MEDIA_PANEL_2}; border-color: {MEDIA_BORDER}; }}
+QWidget#mediaRoom QFrame#libPage {{ background: {MEDIA_PANEL}; }}
+QWidget#mediaRoom QScrollBar::handle {{ background: {MEDIA_BORDER}; }}
+QWidget#mediaRoom QScrollArea, QWidget#mediaRoom QScrollArea > QWidget#qt_scrollarea_viewport,
+QWidget#mediaRoom QScrollArea > QWidget#qt_scrollarea_viewport > QWidget {{ background: {MEDIA_BG}; }}
+QWidget#mediaRoom QListWidget {{ background: {MEDIA_PANEL}; border-color: {MEDIA_BORDER}; }}
+QLabel[room="true"] {{ background: {MEDIA_BG}; border-radius: 8px; }}
+QWidget#emptyNote QLabel {{ color: {MUTED}; background: transparent; }}
 """
 
 
@@ -418,12 +446,7 @@ class _TitleBars(QObject):
 
     def eventFilter(self, obj, e):
         if e.type() == QEvent.Polish and isinstance(obj, QComboBox):
-            # Phase 99: a list that drops down uses Qt's plain item painter, which ignores the style sheet (rows
-            # squeezed together) – every drop-down gets the styled one (not lists that bring their own)
-            v = obj.view()
-            if v is not None and v.itemDelegate() is not None and \
-                    v.itemDelegate().metaObject().className() == "QComboBoxDelegate":
-                obj.setItemDelegate(_ListDelegate(obj))
+            style_list(obj)
             return False
         if e.type() == QEvent.Show and getattr(obj, "isWindow", None) and obj.isWindow() and \
                 obj.property("udp_titlebar") != SKIN:
@@ -448,6 +471,7 @@ class _Hub(QObject):
         super().__init__(parent)
         self.by_type: dict = {}          # QEvent.Type → [filters], the newest first (Qt's own order)
         self.every: list = []            # filters that asked for every event
+        self.aside = False               # Phase 140: stepped aside (building())
 
     def add(self, obj, types) -> None:
         if types is None:
@@ -513,6 +537,38 @@ def remove_app_filter(obj) -> None:
         _APP_FILTERS.remove(obj)
 
 
+@contextlib.contextmanager
+def building():
+    """Phase 140: while a hidden page is made, the app-wide listener steps aside (as for a skin change): Qt called it
+    45,000 times for the Video Editor alone, a third of the second that took – and nothing in it is on the screen yet.
+    Its one job there, the drop-downs' look, is done afterwards: `style_lists`."""
+    app, hub = QApplication.instance(), _HUB
+    if app is None or hub is None or hub.aside:
+        yield
+        return
+    hub.aside = True
+    app.removeEventFilter(hub)
+    try:
+        yield
+    finally:
+        hub.aside = False
+        app.installEventFilter(hub)
+
+
+def style_list(box: QComboBox) -> None:
+    """Phase 99: a list that drops down uses Qt's plain item painter, which ignores the style sheet (rows squeezed
+    together) – every drop-down gets the styled one (not lists that bring their own)."""
+    v = box.view()
+    if v is not None and v.itemDelegate() is not None and \
+            v.itemDelegate().metaObject().className() == "QComboBoxDelegate":
+        box.setItemDelegate(_ListDelegate(box))
+
+
+def style_lists(root) -> None:
+    for box in root.findChildren(QComboBox):
+        style_list(box)
+
+
 def apply(app: QApplication, skin: str | None = None) -> None:
     global _TITLE_FILTER
     old = _palette_now() if ACCENT else {}
@@ -549,7 +605,7 @@ def _apply(app: QApplication, old: dict) -> None:
     for role, color in [(QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Base, PANEL),
                         (QPalette.AlternateBase, ALT), (QPalette.Text, TEXT),
                         (QPalette.Button, PANEL_2), (QPalette.ButtonText, TEXT),
-                        (QPalette.Highlight, ACCENT), (QPalette.HighlightedText, "#ffffff"),
+                        (QPalette.Highlight, ACCENT), (QPalette.HighlightedText, ON_ACCENT),
                         (QPalette.ToolTipBase, PANEL_2), (QPalette.ToolTipText, TEXT),
                         (QPalette.PlaceholderText, MUTED)]:
         pal.setColor(role, QColor(color))
@@ -565,9 +621,12 @@ def _apply(app: QApplication, old: dict) -> None:
     if _TITLE_FILTER is None:
         _TITLE_FILTER = _TitleBars()
         install_app_filter(_TITLE_FILTER, (QEvent.Polish, QEvent.Show))
-        from .table_fit import TableFit                 # (Phase 95: every table fits its window)
+        from .table_fit import TableFit  # (Phase 95: every table fits its window)
         _TITLE_FILTER.tables = TableFit(_TITLE_FILTER)
         install_app_filter(_TITLE_FILTER.tables, (QEvent.Show, QEvent.Resize))
+        from .press import Press         # (Phase 141: every button moves the same way when pressed)
+        _TITLE_FILTER.press = Press(_TITLE_FILTER)
+        install_app_filter(_TITLE_FILTER.press, (QEvent.MouseButtonPress,))
 
 
 def knob_png(target, ring: str, ring_w: float, fill: str, shadow: int = 90, size: int = 22, knob: float = 16.0) -> None:
@@ -598,9 +657,9 @@ def _qss_with_images() -> str:
     from .. import paths
     folder = paths.data_dir() / "ui"
     folder.mkdir(exist_ok=True)
-    tag = SKIN.lower().replace(" ", "_") + "_v67"          # (Phase 67: drawn with the new icons)
+    tag = SKIN.lower().replace(" ", "_") + "_v141"         # (Phase 141: the neutral skins)
     files = {"@DOWN@": ("chevron-down", MUTED, f"down_{tag}.png"), "@UP@": ("chevron-up", MUTED, f"up_{tag}.png"),
-             "@CHECK@": ("check-bold", "#ffffff", "check_v67.png")}
+             "@CHECK@": ("check-bold", ON_ACCENT, f"check_{tag}.png")}
     qss = build_qss()
     # Phase 95 (the owner: "add a slight shadow behind the round of the slider – in the Clean skin it is barely
     # visible"): the handle is a picture – a white knob with a soft shadow under it and a fine ring; the ring turns
@@ -658,7 +717,7 @@ LUCIDE: dict[str, str] = {
     "content-save-edit-outline": "save", "content-save-outline": "save", "crop-free": "scan",
     "crop-portrait": "rectangle-vertical", "crosshairs-gps": "locate-fixed",
     "cursor-default-click-outline": "mouse-pointer-click", "cursor-default-outline": "mouse-pointer-2",
-    "delete-sweep-outline": "trash-2", "dock-left": "panel-left", "dock-right": "panel-right",
+    "delete-sweep-outline": "trash-2", "dock-left": "panel-left", "dock-right": "panel-right", "dock-bottom": "panel-bottom",
     "dock-window": "app-window", "dots-horizontal": "ellipsis", "dots-vertical": "ellipsis-vertical",
     "download-circle": "circle-arrow-down", "draw-pen": "signature", "ear-hearing": "ear",
     "equalizer-outline": "sliders-vertical", "export": "share", "export-variant": "share-2", "eyedropper": "pipette",
@@ -676,7 +735,7 @@ LUCIDE: dict[str, str] = {
     "format-font-size-decrease": "a-arrow-down", "format-font-size-increase": "a-arrow-up",
     "format-list-bulleted": "list", "format-quote-close": "quote", "format-strikethrough": "strikethrough",
     "format-text": "type", "format-underline": "underline",
-    "format-vertical-align-top": "align-vertical-justify-start", "fullscreen-exit": "minimize",
+    "format-vertical-align-top": "align-vertical-justify-start", "fullscreen-exit": "minimize", "fullscreen": "maximize",
     "google-chrome": "chrome", "gradient-horizontal": "blend", "home-sound-out-outline": "house",
     "image-edit-outline": "image-plus", "image-multiple-outline": "images", "image-remove-outline": "image-off",
     "information-outline": "info", "lan": "network", "lan-pending": "network", "link-plus": "link",
@@ -715,6 +774,15 @@ KEEP_MDI = {"star", "star-outline", "star-half-full", "bookmark", "bookmark-outl
 _LUC: dict = {}
 
 
+def _qtawesome():
+    """The icon package – without Qt's 3D-chart and OpenGL modules (about 10 MB), which its helper qtpy loads at every
+    start and nothing here uses (Phase 132)."""
+    from ..utils import leaving_out
+    with leaving_out("PySide6.QtDataVisualization", "PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets"):
+        import qtawesome
+    return qtawesome
+
+
 def _lucide() -> set:
     """Load the Lucide icon font once (assets/icons); an empty set when it isn't there."""
     if "names" not in _LUC:
@@ -722,7 +790,7 @@ def _lucide() -> set:
         try:
             import json
 
-            import qtawesome as qta
+            qta = _qtawesome()
             from ..tools import resource_path
             folder = resource_path("assets/icons")
             if (folder / "lucide.ttf").exists():
@@ -751,7 +819,7 @@ def lucide_name(name: str) -> str:
 
 def _static_icon(name: str, color: str) -> QIcon:
     try:
-        import qtawesome as qta
+        qta = _qtawesome()
         luc = lucide_name(name)
         if luc:
             return qta.icon(f"lucide.{luc}", color=color)
@@ -763,7 +831,7 @@ def _static_icon(name: str, color: str) -> QIcon:
 # Phase 95 (the owner: "after changing the skin it needs a restart"): an icon drawn in one of the skin's colours
 # follows the skin – it asks for the colour when it is painted, so a new skin repaints every such icon at once
 ICON_TOKENS = ("TEXT", "MUTED", "ACCENT", "ACCENT_2", "NAV_TEXT", "NAV_MUTED", "SEL_TEXT", "OK", "ERR", "WARN",
-               "BORDER", "DISABLED", "INDICATOR")
+               "BORDER", "DISABLED", "INDICATOR", "ON_ACCENT", "MARK")
 
 
 def _token_of(color: str | None) -> str:
@@ -820,6 +888,32 @@ def icon(name: str, color: str | None = None) -> QIcon:
     return _static_icon(name, globals().get(color, color) if color in ICON_TOKENS else (color or TEXT))
 
 
+def skin_swatch(name: str) -> QIcon:
+    """Phase 142 (the owner: the skins' icons looked swapped – each was drawn in its own skin's ink, so Clean's black
+    one vanished on Dark and Dark's white one on Clean): the skin itself, small – its ground, a panel, its main button –
+    with an edge that shows on any ground."""
+    pal = SKINS[name]
+    ic = QIcon()
+    for k in (1, 2):
+        pm = QPixmap(18 * k, 18 * k)
+        pm.setDevicePixelRatio(k)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor("#777777"), 1.4))
+        p.setBrush(QColor(pal["NAV_BG"]))
+        p.drawRoundedRect(QRectF(1.1, 1.1, 15.8, 15.8), 4, 4)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(pal["PANEL"]))
+        p.drawRoundedRect(QRectF(6, 3.4, 8.6, 11.2), 1.8, 1.8)
+        p.setBrush(QColor(pal["ACCENT"]))
+        p.drawEllipse(QRectF(8, 6.7, 4.6, 4.6))
+        p.end()
+        for mode in (QIcon.Normal, QIcon.Selected, QIcon.Active):
+            ic.addPixmap(pm, mode)
+    return ic
+
+
 def icon_pixmap(label, name: str, color: str | None = None, size: int = 20) -> None:
     """Phase 95: an icon shown as a label's picture – drawn again in the new skin's colour when the skin changes."""
     token = _token_of(color)
@@ -844,6 +938,7 @@ def load_fonts() -> list[str]:
     fams: list[str] = []
     try:
         from PySide6.QtGui import QFontDatabase
+
         from ..tools import resource_path
         for f in sorted(resource_path("assets/fonts").glob("Inter-*.ttf")):
             fid = QFontDatabase.addApplicationFont(str(f))

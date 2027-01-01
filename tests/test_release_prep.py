@@ -2,7 +2,7 @@
 note that can be hidden for good, the copyright holder in the About box."""
 from PySide6.QtWidgets import QDialog, QTabBar, QWidget
 
-from udp import AUTHOR, COPYRIGHT, ISSUES_PAGE, config
+from udp import AUTHOR, COPYRIGHT
 
 from .test_phase34 import app, pump  # noqa: F401  (the shared Qt fixture; settings: conftest)
 
@@ -17,36 +17,23 @@ def test_settings_say_what_copied_links_do_without_other_programs_names(app, set
     d.deleteLater()
 
 
-def test_the_editor_is_marked_beta_and_its_note_can_be_hidden_for_good(app, settings, monkeypatch):  # noqa: F811
+def test_the_editor_has_no_beta_label_any_more(app, settings, tmp_path):  # noqa: F811
+    """Phase 137 (24 Dec 2026): the Editor passed its proof on the owner's PC, so the badge and its note are gone. (The old
+    test, which wanted them there, is in docs_archive/phase137_before.)"""
+    from PySide6.QtWidgets import QLabel
+
     from udp.gui.video_editor import VideoPage
-    saved = []
-    monkeypatch.setattr(config, "save", lambda s, *a, **k: saved.append(s.editor_beta_note))
-    opened = []
-    monkeypatch.setattr("webbrowser.open", lambda url, *a, **k: opened.append(url))
     vp = VideoPage(QWidget(), settings)
     vp.resize(1300, 700)
     vp.show()
     i = vp.tabs.indexOf(vp.editor_box)
-    assert vp.tabs.tabText(i) == "Editor" and vp.tabs.tabBar().tabButton(i, QTabBar.RightSide) is \
-        vp.beta_pill and vp.beta_pill.text() == "BETA"
+    assert vp.tabs.tabText(i) == "Editor" and vp.tabs.tabBar().tabButton(i, QTabBar.RightSide) is None
     vp.tabs.setCurrentWidget(vp.editor_box)
     pump(app, 0.05)
-    assert vp.beta_note.isVisible() and vp.tabs.cornerWidget() is vp.beta_note    # (no height of its own)
-    vp.tabs.setCurrentWidget(vp.quick)
-    assert not vp.beta_note.isVisible()                            # (only with the Editor)
-    vp.tabs.setCurrentWidget(vp.editor_box)
-    vp.beta_report_b.click()
-    assert opened == [ISSUES_PAGE]
-    for w in (vp.beta_pill.toolTip(), vp.beta_report_b.toolTip(), vp.beta_close_b.toolTip()):
-        assert len(w) <= 45
-    vp.beta_close_b.click()
-    assert not vp.beta_note.isVisible() and settings.editor_beta_note is False and saved == [False]
-    vp2 = VideoPage(QWidget(), settings)                           # (next time: no note, the badge stays)
-    vp2.show()
-    vp2.tabs.setCurrentWidget(vp2.editor_box)
-    assert not vp2.beta_note.isVisible() and vp2.beta_pill.text() == "BETA"
+    assert vp.tabs.cornerWidget() is None
+    assert not [w.text() for w in vp.findChildren(QLabel) if "beta" in w.text().lower()]
+    assert not hasattr(settings, "editor_beta_note")
     vp.deleteLater()
-    vp2.deleteLater()
 
 
 def test_the_about_box_names_the_copyright_holder(app, settings, tmp_path, monkeypatch):  # noqa: F811

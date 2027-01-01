@@ -499,6 +499,7 @@ def ocr_to_docx(path: str, out: str, languages: list[str] | None = None, pages: 
                     tell(progress, (n + 1) / len(sel), f"page {n + 1} of {len(sel)}")
                 continue
             got[0].close()
+        from .pdf_edit import TEXT_ONLY
         from .scan_edit import is_scanned_page
         if page_needs_ocr(page) or is_scanned_page(src, pno):          # (Phase 96: a searchable scan too)
             pages_blocks.append(_scan_blocks(page, langs, tess, dpi))
@@ -507,7 +508,7 @@ def ocr_to_docx(path: str, out: str, languages: list[str] | None = None, pages: 
                 tell(progress, (n + 1) / len(sel), f"page {n + 1} of {len(sel)}")
             continue
         tp = None
-        data = page.get_text("dict", textpage=tp, sort=True) if tp else page.get_text("dict", sort=True)
+        data = page.get_text("dict", textpage=tp, sort=True) if tp else page.get_text("dict", sort=True, flags=TEXT_ONLY)
         blocks = []
         for b in data["blocks"]:
             lines = [ln for ln in b.get("lines", []) if "".join(s["text"] for s in ln["spans"]).strip()]
@@ -563,6 +564,7 @@ def ocr_to_docx(path: str, out: str, languages: list[str] | None = None, pages: 
                 run = para.add_run(rt)
                 run.font.size = pt
                 run.bold = rbold or None
+                _indic_size(run)
                 if mark:                                   # ("[unreadable]", "[hidden]": grey, slanted)
                     from docx.shared import RGBColor
                     run.italic = True
@@ -573,6 +575,21 @@ def ocr_to_docx(path: str, out: str, languages: list[str] | None = None, pages: 
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     doc.save(out)
     return out
+
+
+def _indic_size(run) -> None:
+    """Phase 133: Word takes the size (and the bold) of Bengali and Hindi letters from settings of their own – without them
+    they came out tiny."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    look = run._r.get_or_add_rPr()
+    for name, own in (("w:sz", "w:szCs"), ("w:b", "w:bCs")):
+        el = look.find(qn(name))
+        if el is not None and look.find(qn(own)) is None:
+            new = OxmlElement(own)
+            for k, v in el.attrib.items():
+                new.set(k, v)
+            el.addnext(new)
 
 
 LIST_NUM = re.compile(r"^(\(?\d{1,3}[.)]|\(?[০-৯०-९]{1,3}[.),।]|\(?[a-zক-হक-ह][.)]|\(?[ivx]{1,4}[.)])\s")
@@ -793,8 +810,10 @@ def _run_words(page, textpage, k: float) -> dict:
     """Phase 96: the reader's words, from its runs of letters – Hindi and Bengali come without space characters
     (each word its own run), so PyMuPDF's "words" would join a whole line into one. {(block, line): [(text,
     box in pixels)]} – `k` turns page points into pixels."""
+    from .pdf_edit import TEXT_ONLY
     rows: dict = {}
-    got = page.get_text("rawdict", textpage=textpage) if textpage is not None else page.get_text("rawdict")
+    got = page.get_text("rawdict", textpage=textpage) if textpage is not None else \
+        page.get_text("rawdict", flags=TEXT_ONLY)
     for bn, blk in enumerate(got.get("blocks", [])):
         for lnn, line in enumerate(blk.get("lines", [])):
             for span in line.get("spans", []):
@@ -1037,9 +1056,10 @@ NAMES = {"eng": "English", "hin": "Hindi", "ben": "Bengali", "mar": "Marathi", "
          "mal": "Malayalam", "san": "Sanskrit"}
 
 
-def has_headline(gray) -> bool:
+def has_headline(gray, share: float = 0.7, much: float = 3.0) -> bool:
     """Phase 96: a line of Devanagari / Bengali / Gurmukhi writing – its letters hang from one long top line
-    (shirorekha), so one row of the line is dark across most of its width; Latin letters never do that."""
+    (shirorekha), so one row of the line is dark across most of its width; Latin letters never do that. (Phase 129:
+    `share` of the width and `much` × the other rows – set by a caller that already knows the line is Bengali.)"""
     import cv2
     import numpy as np
     if gray is None or gray.size == 0 or gray.shape[0] < 8:
@@ -1055,7 +1075,7 @@ def has_headline(gray) -> bool:
     if body.size < 3:
         return False
     # (measured: Hindi's top line 0.88 of the width, 3.8 × the rest; English 0.56 and 2.2)
-    return bool(rows[top] > 0.7 and rows[top] > 3.0 * float(np.median(body)) and top < 0.6 * span.shape[0])
+    return bool(rows[top] > share and rows[top] > much * float(np.median(body)) and top < 0.6 * span.shape[0])
 
 
 def script_share(text: str, lang: str) -> float:

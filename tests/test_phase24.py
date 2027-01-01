@@ -342,6 +342,7 @@ def test_downloads_pause_while_a_game_runs_and_continue_afterwards(tmp_path, dat
     from udp import busy
     procs = {"explorer.exe"}
     monkeypatch.setattr(busy, "running_programs", lambda: procs)
+    monkeypatch.setattr(busy, "fullscreen_program", lambda: False)      # (a film on the owner's own screen, 28 Dec 2026)
     m = _manager(tmp_path, busy_enabled=True, busy_programs=["game.exe"])
     a = m.add("https://x.test/a.bin", kind="http", resolved=True)
     assert _wait(lambda: a.status == "downloading")

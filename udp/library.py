@@ -9,6 +9,7 @@ on this PC (it is not part of the sync file).
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import logging
@@ -117,6 +118,15 @@ class Book:
             size = 0
         return f"{os.path.basename(self.path).lower()}|{size}"
 
+    def twin(self) -> Book:
+        """An independent copy (Phase 143: ten times quicker than reading the row again)."""
+        b = Book.__new__(Book)
+        b.__dict__.update(self.__dict__)
+        for k in ("tags", "bookmarks", "notes", "subjects"):
+            v = getattr(self, k)
+            setattr(b, k, copy.deepcopy(v) if v else [])
+        return b
+
     @classmethod
     def from_dict(cls, d: dict) -> "Book":
         known = set(cls.__dataclass_fields__)
@@ -131,7 +141,17 @@ class Library:
     def __init__(self, db_path: str | Path | None = None):
         self.path = str(db_path or (paths.data_dir() / "library.db"))
         self._lock = threading.RLock()
+        self._writes = 0                             # (Phase 143, see all())
+        self._read: tuple | None = None
         self._c = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        # 30 Dec 2026: every small change (the page a book was left at, a minute read) waited for the disk several times – a book
+        # closed with 600 on the shelf took 0.96 s on the owner's PC. The way the downloads' database works (db.py): each
+        # change is added to a log at once; nothing can be damaged by a power cut, at most the last moment is lost.
+        try:
+            self._c.execute("PRAGMA journal_mode=WAL")
+            self._c.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:                        # (a folder that doesn't allow it: as before)
+            log.debug("ignored error", exc_info=True)
         self._c.execute("CREATE TABLE IF NOT EXISTS books (id TEXT PRIMARY KEY, path TEXT UNIQUE, data TEXT)")
         self._c.execute("CREATE TABLE IF NOT EXISTS sessions (book_id TEXT, title TEXT, day TEXT, start REAL, "
                         "seconds REAL, page_from INTEGER, page_to INTEGER)")
@@ -145,13 +165,31 @@ class Library:
     # -------------------------------------------------------------- basics
     def _save(self, b: Book) -> None:
         with self._lock:
+            known = self._read is not None and self._read[0] == self._stamp()
+            self._writes += 1
+            data = json.dumps(asdict(b))
             self._c.execute("INSERT INTO books(id, path, data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE "
-                            "SET path=excluded.path, data=excluded.data", (b.id, b.path, json.dumps(asdict(b))))
+                            "SET path=excluded.path, data=excluded.data", (b.id, b.path, data))
+            if known:                                # (30 Dec: one book changed – the other 600 needn't be read again)
+                books = self._read[1]
+                at = next((i for i, x in enumerate(books) if x.id == b.id), -1)
+                new = Book.from_dict(json.loads(data))
+                self._read = (self._stamp(), [*books[:at], new, *books[at + 1:]] if at >= 0 else [*books, new])
+
+    def _stamp(self) -> tuple:
+        return self._writes, self._c.execute("PRAGMA data_version").fetchone()[0]
 
     def all(self) -> list[Book]:
+        """Every book – each call its own copies, so a changed one isn't kept until update()."""
         with self._lock:
-            rows = self._c.execute("SELECT data FROM books").fetchall()
-        return [Book.from_dict(json.loads(r[0])) for r in rows]
+            # Phase 143: the Library's pages ask for all books ten times to be drawn once (500 books: 0.15 s of reading the
+            # same rows). Read again only when something was written – here, or by another connection (data_version).
+            stamp = self._stamp()
+            if self._read is None or self._read[0] != stamp:
+                rows = self._c.execute("SELECT data FROM books").fetchall()
+                self._read = (stamp, [Book.from_dict(json.loads(r[0])) for r in rows])
+            books = self._read[1]
+        return [b.twin() for b in books]
 
     def get(self, book_id: str) -> Book | None:
         with self._lock:
@@ -170,6 +208,7 @@ class Library:
 
     def remove(self, book_id: str) -> None:
         with self._lock:
+            self._writes += 1
             self._c.execute("DELETE FROM books WHERE id=?", (book_id,))
 
     # -------------------------------------------------------------- adding
@@ -387,7 +426,8 @@ class Library:
             n += 1
         return n
 
-    def add_folder(self, folder: str) -> list[Book]:
+    def add_folder(self, folder: str, seen=None) -> list[Book]:
+        """`seen(n)`: called after each book, n = how many so far (Phase 143: from the thread that adds them)."""
         from .formats import DOCUMENT_EXTS
         added = []
         self._bulk = True
@@ -399,6 +439,8 @@ class Library:
                     b = self.add(os.path.join(dp, f))
                     if b:
                         added.append(b)
+                        if seen is not None:
+                            seen(len(added))
         finally:
             self._bulk = False
         if added:

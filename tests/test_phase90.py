@@ -155,11 +155,11 @@ def test_new_colour_controls_and_strength_beside_the_look(qapp_85, editor):  # n
         ed.g_spins[k].setValue(-30)
         ed._grade_commit()
         assert ed.project.clip(v.id).grade[k] == pytest.approx(-0.3)
-    assert ed._spins_grid.indexOf(ed.g_spins["lut_mix"]) >= 0                 # (narrow beside the picture …)
-    ed.show_workspace("colour")
-    assert ed._look_row.indexOf(ed.g_spins["lut_mix"]) == 1                    # (… beside the look in Colour)
-    ed.show_workspace("edit")
-    assert ed._spins_grid.indexOf(ed.g_spins["lut_mix"]) >= 0
+    # (30 Dec 2026: the strength is a slider under the look, in every place – it was moved beside it)
+    looks = ed.colour_parts[2]
+    for ws in ("edit", "colour", "edit"):
+        ed.show_workspace(ws)
+        assert looks.isAncestorOf(ed.g_spins["lut_mix"]) and looks.isAncestorOf(ed.g_look)
 
 
 def test_looks_on_the_clips_own_frame_split_and_match(qapp_85, editor):  # noqa: F811

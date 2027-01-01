@@ -203,7 +203,10 @@ def find_voice(p: ve.Project, ids, stop=None, say=None) -> dict:
         if say:
             say("Listening to the voice…", k / len(snds))
         try:
-            audio = vsmart.read_sound(p.media_of(c).path, c.inp, min(c.span(), 120.0))
+            audio = vsmart.read_sound(p.media_of(c).path, c.inp, min(c.span(), 120.0), stop,
+                                      (lambda f, k=k: say(None, (k + f) / len(snds))) if say else None)
+        except vquick.Stopped:
+            raise
         except Exception:  # noqa: BLE001  (unreadable: the plain chain)
             audio = None
         out[c.id] = vaudio.clean_fx(vquick.voice_fx(audio))
@@ -293,8 +296,8 @@ def find_pauses(p: ve.Project, ids, stop=None, say=None) -> dict:
             continue
         if say:
             say("Finding the pauses…", k / len(snds))
-        audio = vsmart.read_sound(p.media_of(c).path, c.inp, c.dur)
-        found, _thr = vsmart.quiet_ranges(audio, None, 0.6, vsmart.PAUSE_PAD)
+        found, _thr = vsmart.quiet_in(p.media_of(c).path, c.inp, c.dur, 0.6, vsmart.PAUSE_PAD, stop,
+                                      (lambda f, k=k: say(None, (k + f) / len(snds))) if say else None)
         total = sum(b - a for a, b in found)
         if found and total < 0.9 * c.dur:
             out[c.id] = [(c.start + a, c.start + b) for a, b in found]
@@ -325,7 +328,8 @@ def find_tall(p: ve.Project, ids, stop=None, say=None) -> dict:
         m = p.media_of(c)
         if say:
             say(f"Following the speaker in {m.label}…", k / len(vids))
-        tr, _how = vsmart.subject_track(m.path, c.inp, c.span(), 0.2, None, stop)
+        tr, _how = vsmart.subject_track(m.path, c.inp, c.span(), 0.2,
+                                        (lambda f, k=k: say(None, (k + f) / len(vids))) if say else None, stop)
         out[c.id] = vsmart.keyframes(tr)
     return out
 

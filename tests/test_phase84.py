@@ -33,7 +33,7 @@ def editor(qapp, settings, media):  # noqa: F811
     ed.show()
     _pump(qapp, 0.2)
     ed.import_files([media["red"], media["tone"]])
-    assert _until(qapp, lambda: ed.bin.count() == 2)
+    assert _until(qapp, lambda: ed.bin.count() == 2, 120)     # (28 Dec 2026: reading two files took over 20 s on a busy PC)
     red = next(m for m in ed.project.media.values() if m.path == media["red"])
     ed.place_media([red.id], ed.project.tracks_of("video")[-1].id, 0)
     ed.timeline.fit()

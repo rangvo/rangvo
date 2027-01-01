@@ -3,12 +3,13 @@ downloadable file / video on it, with names and sizes, then pick what to downloa
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 import httpx
 
@@ -46,6 +47,19 @@ class GrabbedLink:
     width: int | None = None          # images: pixel size and format (for filters/preview)
     height: int | None = None
     fmt: str = ""
+    playlist: dict = field(default_factory=dict)      # Phase 142: {"title", "url", "index", "duration", "thumb"}
+
+
+def playlist_fields(link: GrabbedLink, folder: str, quality: str) -> dict:
+    """Phase 142: what a download remembers of its playlist (DownloadItem fields; {} for any other link). The same playlist
+    added again to the same folder in the same quality joins the row that is there."""
+    p = link.playlist
+    if link.source != "playlist" or not p.get("title"):
+        return {}
+    key = hashlib.sha1("|".join((p.get("url") or "", folder, quality)).encode("utf-8", "replace")).hexdigest()
+    return {"playlist_id": key, "playlist_title": p["title"], "playlist_url": p.get("url") or "",
+            "playlist_index": int(p.get("index") or 0), "media_title": "" if link.name == link.url else link.name,
+            "duration": float(p.get("duration") or 0), "thumb_url": p.get("thumb") or ""}
 
 
 class _LinkParser(HTMLParser):
@@ -101,6 +115,8 @@ def _classify(url: str, source: str, text: str = "") -> GrabbedLink | None:
     if is_torrent_link(url):
         name = sanitize_filename(filename_from_url(url) or text or "download.torrent")
         return GrabbedLink(url, name, "Torrents", Kind.TORRENT.value, source)
+    if re.search(r"/wiki/File:", url, re.I) and is_gallery_url(url):     # (Phase 139: the page about a picture, not the .jpg)
+        return GrabbedLink(url, text or url, "Images", Kind.GALLERY.value, source)
     if looks_like_file_url(url) or source == "a-download":
         name = sanitize_filename(filename_from_url(url) or text or "download")
         if source == "a-download" and text:
@@ -115,6 +131,34 @@ def _classify(url: str, source: str, text: str = "") -> GrabbedLink | None:
     if is_gallery_url(url):
         return GrabbedLink(url, text or url, "Images", Kind.GALLERY.value, source)
     return None
+
+
+# Phase 139: a wiki's own pages (help, talk, recent changes, "edit") – never something to download
+_WIKI_OWN = re.compile(r"/wiki/(?:Main_Page$|Special:|Help:|Commons:|Wikipedia:|Project:|User:|Template:|MediaWiki:|Portal:"
+                       r"|[^/:]*[_ ]talk:|Talk:)|/w/index\.php", re.I)
+
+
+def _nice_name(url: str) -> str:
+    """The last part of a page's address as words ("File:Kingfisher_(2019).jpg" → "Kingfisher (2019).jpg")."""
+    last = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]).replace("_", " ").strip()
+    return re.sub(r"^(?:File|Category|Gallery):", "", last) or url
+
+
+def _own_gallery(links: list[GrabbedLink], page_url: str) -> list[GrabbedLink]:
+    """Phase 139: a page that is a gallery itself (a photo site, Wikimedia) links to dozens of others: its menu, the
+    neighbours. They were all ticked – one click would have downloaded them all. Now the page itself is the first
+    line, ticked, and the others wait for yours. An album linked from another site's page stays ticked."""
+    links = [l for l in links if not (l.kind == Kind.GALLERY.value and _WIKI_OWN.search(l.url))]
+    for l in links:
+        if l.kind == Kind.GALLERY.value and l.name == l.url:
+            l.name = _nice_name(l.url)
+    host = urlparse(page_url).netloc.lower()
+    if not host or not is_gallery_url(page_url) or not any(l.kind == Kind.GALLERY.value for l in links):
+        return links
+    for l in links:
+        if l.kind == Kind.GALLERY.value and urlparse(l.url).netloc.lower() == host:
+            l.checked = False
+    return [GrabbedLink(page_url, "All pictures on this page", "Images", Kind.GALLERY.value, "page"), *links]
 
 
 def _magnet_name(url: str) -> str:
@@ -144,7 +188,7 @@ def links_from_list(urls: list[str], page_url: str, include_images: bool = False
         if link.category == "Images" and link.kind == Kind.HTTP.value and not include_images:
             continue
         out.append(link)
-    return out
+    return _own_gallery(out, page_url)
 
 
 def links_from_html(html: str, page_url: str, include_images: bool = False) -> list[GrabbedLink]:
@@ -174,7 +218,7 @@ def links_from_html(html: str, page_url: str, include_images: bool = False) -> l
         if link.category == "Images" and not include_images and tag in ("img", "source"):
             continue
         out.append(link)
-    return out
+    return _own_gallery(out, page_url)
 
 
 def links_from_text(text: str) -> list[GrabbedLink]:
@@ -190,13 +234,18 @@ def links_from_text(text: str) -> list[GrabbedLink]:
 
 
 class GrabError(Exception):
-    """Readable message for the user."""
+    """Readable message for the user. `kind` "refused": the site didn't let the app read the page (Phase 139: the
+    person's browser may be asked instead – never for an "are you a person?" check)."""
+    kind = ""
 
 
 def _media_links(page_url: str, settings: Settings) -> list[GrabbedLink]:
     info = get_info(page_url, settings)
     if info.is_playlist:
-        return [GrabbedLink(u, t, "Video", Kind.MEDIA.value, "playlist") for u, t in info.entries]
+        facts = info.entry_facts if len(info.entry_facts) == len(info.entries) else [{}] * len(info.entries)
+        return [GrabbedLink(u, t, "Video", Kind.MEDIA.value, "playlist",
+                            playlist={"title": info.title, "url": page_url, "index": n, **f})
+                for n, ((u, t), f) in enumerate(zip(info.entries, facts), 1)]
     return [GrabbedLink(page_url, info.title, "Video", Kind.MEDIA.value, "page")]
 
 
@@ -245,6 +294,16 @@ def grab_page(page_url: str, settings: Settings, include_images: bool = False,
     links: list[GrabbedLink] = []
     try:
         r, text = _read_page(client, page_url)
+        if r.status_code in (403, 429) and not cookies:
+            # Phase 139: Wikipedia's sites refuse a program that calls itself a browser and let one in that says who
+            # it is – so the page is asked for once more under Rangvo's own name
+            from . import HOME_PAGE, __version__
+            from .article import is_bot_wall as _wall
+            if not _wall(text, r.status_code):
+                client.headers["User-Agent"] = f"Rangvo/{__version__} (+{HOME_PAGE})"
+                r2, text2 = _read_page(client, page_url)
+                if r2.status_code < 400:
+                    r, text = r2, text2
         ctype = r.headers.get("Content-Type", "")
         if r.status_code < 400 and "html" not in ctype and "text" not in ctype:
             name = sanitize_filename(filename_from_url(str(r.url)) or "download")
@@ -274,11 +333,13 @@ def grab_page(page_url: str, settings: Settings, include_images: bool = False,
         try:
             return _media_links(page_url, settings)
         except DownloadError as e:
-            raise GrabError(
+            err = GrabError(
                 f"{page_error}. yt-dlp could not read it either: {e}\n"
                 "If this is a private or login-only page, turn on Settings → Video sites → "
                 "'Use cookies from browser', or use the browser extension's "
-                "'Grab all links on this page'.") from e
+                "'Grab all links on this page'.")
+            err.kind = "refused" if " refused the request (HTTP 40" in page_error or "(HTTP 429)" in page_error else ""
+            raise err from e
     # A page with no direct files may still have a video yt-dlp's generic extractor finds.
     if not any(l.kind == Kind.MEDIA.value for l in links):
         links.append(GrabbedLink(page_url, "Video on this page (if any)", "Video",

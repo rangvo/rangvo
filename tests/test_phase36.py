@@ -561,8 +561,8 @@ def test_video_page_in_the_main_window(app, settings, tmp_path, sample_video):
     shot(win, "36_video_page")
     win.open_converter_with([str(sample_video)])                           # (from the player / downloads)
     assert page.tabs.currentWidget() is win.converter_tab and win.converter_tab.files.count() == 1
-    win.open_file_in_app(str(sample_video), "edit")
-    assert page.tabs.currentWidget() is win.converter_tab
+    win.open_file_in_app(str(sample_video), "edit")                        # (Phase 140: "Edit video…" is Quick edit)
+    assert page.tabs.currentWidget() is page.quick and page.quick.files == [str(sample_video)]
     page.show_editor()
     assert page.editor_shown()
     assert win.quit_app()

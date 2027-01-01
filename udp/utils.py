@@ -1,11 +1,30 @@
 """Small helpers: filenames, categories, formatting, URL extraction."""
 from __future__ import annotations
 
+import contextlib
 import mimetypes
 import os
 import re
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+# ----------------------------------------------------------------- the start
+@contextlib.contextmanager
+def leaving_out(*modules: str):
+    """Phase 132: while a package is imported, optional modules it would load "just in case" count as not installed (the
+    package has its own way on without them). For parts Rangvo never uses – they were read from the disk at every start.
+    A module that is loaded already stays; afterwards all of them can be imported as usual."""
+    out = [m for m in modules if m not in sys.modules]
+    for m in out:
+        sys.modules[m] = None
+    try:
+        yield
+    finally:
+        for m in out:
+            if sys.modules.get(m, 0) is None:
+                del sys.modules[m]
+
 
 # ----------------------------------------------------------------- filenames
 _WIN_RESERVED = {

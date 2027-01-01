@@ -10,28 +10,30 @@ Thread model
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime as dt
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import system
+from . import row_pics, streams, system
 from .config import Settings
 from .db import Database
 from .engine.article_engine import ArticleDownloader, forget_snapshot
 from .engine.ftp_engine import FtpDownloader, is_ftp_url
 from .engine.gallery_engine import GalleryDownloader, is_gallery_url
-from .engine.http_engine import DownloadError, DownloadStopped, HttpDownloader, WebPageError
-from .engine.media_engine import MediaDownloader
+from .engine.http_engine import DownloadError, DownloadStopped, HttpDownloader, PersonCheckError, WebPageError, same_file
+from .engine.media_engine import AlreadyHere, MediaDownloader, video_key
 from .engine.torrent_engine import TorrentDownloader
 from .detect import detect_kind
 from .engine.ratelimit import TokenBucket
 from .models import DownloadItem, Kind, Status
 from .postprocess import ChecksumError
-from .utils import category_for, filename_from_url, redact_url, same_site, sanitize_filename
+from .utils import category_for, filename_from_url, host_of, redact_url, same_site, sanitize_filename, site_key
 
 log = logging.getLogger(__name__)
 
@@ -66,8 +68,43 @@ class Job:
     last_save: float = 0.0
 
 
+_COUNTDOWN = re.compile(r"\bwait\b[^<>]{0,40}(?:<[^>]*>[^<>]{0,40}){0,4}\b\d{1,3}\s*sec", re.I)
+
+
+def wants_a_person(html: str, status: int) -> bool:
+    """Phase 134: a page with an "are you a person?" check, or a file host's countdown."""
+    from .article import is_bot_wall
+    head = (html or "")[:200_000]
+    return is_bot_wall(html, status) or ("download" in head.lower() and bool(_COUNTDOWN.search(head)))
+
+
+def run_message(done: list[str], failed: list[tuple[str, str]], person: list[str], paused: list[str]
+                ) -> tuple[str, str] | None:
+    """Phase 134 – the message when the queue has nothing left to do: what really happened, (title, text). None when
+    there is nothing new to say (one download alone has said it already; you paused them yourself)."""
+    n, total = len(done), len(done) + len(failed) + len(person)
+    if not total or total + len(paused) == 1:
+        return None
+
+    def names(xs: list[str]) -> str:
+        return ", ".join(xs[:3]) + (f" and {len(xs) - 3} more" if len(xs) > 3 else "")
+    still = f"{len(paused)} {'is' if len(paused) == 1 else 'are'} paused." if paused else ""
+    if n == total:
+        if not paused:
+            return "All downloads finished", f"{n} files are ready."
+        return f"{n} download{'s' if n != 1 else ''} finished", still
+    lines = [f"Waiting for you: {names(person)}" if person else "",
+             f"Not finished: {names([f'{f} ({why})' if why else f for f, why in failed])}" if failed else "", still]
+    title = f"{n} of {total} downloads finished" if n or person else \
+        f"{total} download{'s' if total != 1 else ''} didn't finish"
+    return title, "\n".join(x for x in lines if x)
+
+
 class DownloadManager:
     SAVE_EVERY = 2.0
+    RETRY_AFTER = (60.0, 300.0, 900.0)    # Phase 134: a short problem is tried again after these seconds
+    CHECK_WAIT_S = 60 * 60                # Phase 134: how long a download waits for you to pass its page's check
+    WAIT_LINK_S = 20 * 60          # Phase 134: how long a download waits for its new link from the browser
 
     def __init__(self, settings: Settings, db: Database, autostart_loop: bool = True):
         self.settings = settings
@@ -76,6 +113,11 @@ class DownloadManager:
         self.items: dict[str, DownloadItem] = {}
         self.jobs: dict[str, Job] = {}
         self.forced: set[str] = set()
+        self.in_turn: set[str] = set()       # Phase 142: videos of a playlist started together – not all 24 at once
+        self._run: dict[str, str] = {}                   # Phase 134: item id -> how it ended in this run of the queue
+        self._asked = ""                                 # Phase 134: the download whose check page is open
+        self.browser_linked: Callable[[], bool] = lambda: False       # is a browser with the extension connected?
+        self._waiting: dict[str, float] = {}             # Phase 134: item id -> until when it waits for a new link
         self.listeners: list[EventCallback] = []
         self.limiter = TokenBucket(settings.speed_limit_kbps * 1024)
         self.engines: dict[str, type] = {Kind.HTTP.value: HttpDownloader,
@@ -90,11 +132,14 @@ class DownloadManager:
         self.release_hooks: list[Callable[[list[str]], None]] = []
         # url -> (cookies, user agent) from the browser, for downloads that have none (udp/browser_link.py)
         self.cookie_source: Callable[[str], tuple[str, str]] | None = None
+        # page -> the video streams the browser's player loaded there (Phase 134, udp/streams.py)
+        self.stream_source: Callable[[str], list[dict]] | None = None
         self.queue_running = not settings.scheduler.enabled      # the main queue
         self.busy = ""                       # why downloads hold back right now (udp/busy.py), "" = not busy
         self._busy_checked = 0.0
         self._busy_paused: set[str] = set()
         self._queue_had_work = False
+        self._ending = 0                     # Phase 142: downloads that ended but haven't said so yet
         self._run_completed = 0              # downloads finished since the queue last became busy (Phase 26)
         self._run_interrupted = False        # …and whether the user paused one / one failed meanwhile
         self._sched_fired: set[tuple[str, str]] = set()
@@ -313,6 +358,39 @@ class DownloadManager:
                     return i
         return None
 
+    def find_same(self, url: str) -> DownloadItem | None:
+        """Phase 134: a download of this link – or, for a video, by any other link to it – that is unfinished, or
+        finished with its file still there."""
+        hit, key = self.find_by_url(url), video_key(url)
+        if hit:
+            return hit
+        with self.lock:
+            items = list(self.items.values())
+        for i in items:
+            same = url in (i.url, i.page_url) or bool(key) and key in (video_key(i.url), video_key(i.final_url))
+            if same and i.status != Status.FAILED.value and (i.status != Status.COMPLETED.value or
+                                                             os.path.exists(i.path)):
+                return i
+        return None
+
+    def _same_video(self, item: DownloadItem, url: str) -> DownloadItem | None:
+        """The download that has this video already, in the same quality: finished (its file is there) or started
+        before this one."""
+        key = "" if item.again else video_key(url)
+        if not key:
+            return None
+
+        def quality(i: DownloadItem) -> str:
+            return i.media_format or self.settings.media_format or "best"
+        with self.lock:
+            others = [i for i in self.items.values() if i is not item and i.kind == Kind.MEDIA.value and
+                      quality(i) == quality(item) and key in (video_key(i.url), video_key(i.final_url))]
+            for i in others:
+                if i.status == Status.COMPLETED.value and os.path.exists(i.path) or \
+                        i.id in self.jobs and (i.created_at, i.id) < (item.created_at, item.id):
+                    return i
+        return None
+
     # ================================================================ actions
     def detect_kind(self, url: str) -> str:
         if self.kind_detector:
@@ -329,6 +407,10 @@ class DownloadManager:
         for k, v in fields.items():
             if hasattr(item, k) and v is not None:
                 setattr(item, k, v)
+        mine = next((s for s in item.streams if s["url"] == item.url), None)
+        if mine:                                        # (Phase 134: a stream picked in the extension's list)
+            item.page_url, item.streams = item.page_url or item.referer, []
+            streams.apply(item, mine)
         if item.cookies and not item.cookie_url:
             item.cookie_url = item.url                  # (whose login it is – it goes to that website only)
         if item.filename:
@@ -358,23 +440,48 @@ class DownloadManager:
             self.items[item.id] = item
             if start_now:
                 self.forced.add(item.id)
+                if item.playlist_id:
+                    self.in_turn.add(item.id)
         self._persist(item)
         self._emit("added", item)
         self._wake.set()
         return item
 
-    def start(self, item_id: str) -> None:
-        """Start / resume now (ignores the queue limit, like IDM's 'Resume')."""
+    def start(self, item_id: str, in_turn: bool = False) -> None:
+        """Start / resume now (ignores the queue limit, like IDM's 'Resume'). `in_turn`: see start_many."""
         with self.lock:
             item = self.items.get(item_id)
             if not item or item_id in self.jobs or item.status == Status.COMPLETED.value:
                 return
+            if self._waiting.pop(item_id, None) is not None:       # (Phase 134: started – no longer waiting)
+                item.waiting_link, item.needs_person, item.note = False, False, ""
+            item.retry_at, item.retries = 0.0, 0
             item.status = Status.QUEUED.value
             item.error = ""
             self.forced.add(item_id)
+            (self.in_turn.add if in_turn else self.in_turn.discard)(item_id)     # (one alone, asked for by name: now)
         self._persist(item)
         self._emit("changed", item)
         self._wake.set()
+
+    def start_many(self, item_ids: list[str]) -> None:
+        """Phase 142: several at once. Videos of the same playlist go in turn, as many side by side as Settings allows."""
+        from collections import Counter
+        with self.lock:
+            lists = Counter(i.playlist_id for i in map(self.items.get, item_ids) if i is not None and i.playlist_id)
+            turn = {x for x in item_ids if x in self.items and lists.get(self.items[x].playlist_id, 0) > 1}
+        for x in item_ids:
+            self.start(x, x in turn)
+
+    def set_facts(self, item_id: str, facts: dict) -> None:
+        """Phase 142: length and picture size of a finished video, read from its file."""
+        item = self.get(item_id)
+        if item is None or not facts:
+            return
+        for k in ("duration", "width", "height"):
+            if facts.get(k):
+                setattr(item, k, facts[k])
+        self._persist(item)
 
     def choose_files(self, item_id: str, wanted: list) -> None:
         """Phase 51: which files of a torrent to download (a bool per file). A torrent that is running takes the
@@ -427,6 +534,8 @@ class DownloadManager:
                 return
             if item.status == Status.QUEUED.value:
                 item.status = Status.PAUSED.value
+                if item.retry_at:                          # (Phase 134: it was going to be tried again)
+                    item.retry_at, item.retries, item.note = 0.0, 0, ""
         self._persist(item)
         self._emit("changed", item)
 
@@ -447,6 +556,7 @@ class DownloadManager:
             if not item:
                 return
             self.forced.discard(item_id)
+            self._waiting.pop(item_id, None)
             job = self.jobs.get(item_id)
             if job:
                 job.reason = "remove_delete" if delete_file else "remove"
@@ -474,7 +584,13 @@ class DownloadManager:
                 leftovers.append(item.path)            # unfinished torrent data
         targets = list(leftovers)
         if delete_file:
-            if done and item.kind != Kind.GALLERY.value:
+            with self.lock:                                # (Phase 134: a file that another row shows stays)
+                shared = bool(item.filename) and any(
+                    i.filename and i.status == Status.COMPLETED.value and
+                    os.path.normcase(i.path) == os.path.normcase(item.path) for i in self.items.values())
+            if shared:
+                log.info("the file of this row belongs to another download too – kept")
+            elif done and item.kind != Kind.GALLERY.value:
                 targets.append(item.path)
             targets += list(item.output_files)           # extracted folders / gallery images
         base = os.path.abspath(item.save_dir or self.settings.download_dir)
@@ -510,6 +626,8 @@ class DownloadManager:
                         break
                     d = os.path.dirname(d)
         self.db.delete(item.id)
+        self.in_turn.discard(item.id)
+        row_pics.forget(item.id)                           # (Phase 142: its small picture)
         self._emit("removed", item)
 
     def redownload(self, item_id: str) -> None:
@@ -525,6 +643,8 @@ class DownloadManager:
             item.part_path = ""
             item.segments = []
             item.downloaded = 0
+            item.again = True                     # (you asked for it: another copy of the video doesn't stop it)
+            streams.back_to_page(item)            # (Phase 134: a stream's link is long expired)
             item.finished_at = None
             item.error = ""
             item.output_files = []
@@ -555,6 +675,120 @@ class DownloadManager:
             self._persist(item)
         self._emit("changed", item)
         self.start(item_id)
+        return True
+
+    # ------------------------------------------------ Phase 134: the new link from the page (IDM: "Refresh address")
+    def wait_for_link(self, item_id: str, seconds: float | None = None) -> str:
+        """The next download of this file that the browser hands over continues this one. Returns the page to open
+        ("" when none is known)."""
+        from .sources import origin
+        with self.lock:
+            item = self.items.get(item_id)
+            if not item or item.status == Status.COMPLETED.value:
+                return ""
+            running = item_id in self.jobs
+            self.forced.discard(item_id)
+            item.retry_at = 0.0
+            self._waiting[item_id] = time.monotonic() + (self.WAIT_LINK_S if seconds is None else seconds)
+            item.waiting_link = True
+            item.note = "Waiting for the new link – start the download on the page"
+            if not running:
+                item.status = Status.PAUSED.value
+        if running:
+            self.pause(item_id)                            # (it goes on with the new link)
+        self._persist(item)
+        self._emit("changed", item)
+        return origin(item).url
+
+    def stop_waiting(self, item_id: str) -> None:
+        with self.lock:
+            item = self.items.get(item_id)
+            if self._waiting.pop(item_id, None) is None or item is None:
+                return
+            item.waiting_link = item.needs_person = False
+            item.note = ""
+        self._emit("changed", item)
+
+    def next_check(self) -> tuple[DownloadItem, str] | None:
+        """Phase 134: the next page to open for you – one at a time, so that every file finds its own download."""
+        from .sources import origin
+        if self.busy or not self.settings.open_check_pages:
+            return None
+        waiting = [i for i in self._waiting_items() if i.needs_person]
+        with self.lock:
+            if any(i.id == self._asked for i in waiting):
+                return None
+            self._asked = waiting[0].id if waiting else ""
+        return (waiting[0], origin(waiting[0]).url) if waiting else None
+
+    def _whose(self, wanted: list[DownloadItem], req: dict) -> list[DownloadItem]:
+        """Downloads with nothing to compare (no size yet): only the one it clearly belongs to – its own page sent the
+        link, its page is the one that was opened, or it is the only one."""
+        from .sources import origin
+        known, blind = [i for i in wanted if i.size], [i for i in wanted if not i.size]
+
+        def plain(u: str) -> str:
+            return u.split("#")[0].rstrip("/")
+        own = [i for i in blind if req.get("referer") and plain(origin(i).url) == plain(req["referer"])]
+        asked = [i for i in blind if i.id == self._asked]
+        return known + (own[:1] or asked or (blind if len(blind) == 1 else []))
+
+    def _waiting_items(self) -> list[DownloadItem]:
+        now = time.monotonic()
+        for i in [i for i, until in list(self._waiting.items()) if until < now]:
+            self.stop_waiting(i)
+        with self.lock:
+            return [self.items[i] for i in self._waiting if i in self.items]
+
+    @staticmethod
+    def _may_be_for(item: DownloadItem, req: dict) -> bool:
+        """Worth a look? With bytes or a size to compare: always (same_file decides). Without: only a download that
+        comes from the page's own website."""
+        if item.size:
+            return True
+        ours = [u for u in (item.page_url, item.referer, item.url) if u.lower().startswith(("http://", "https://"))]
+        theirs = [u for u in (req["urls"][0], req.get("referer") or "") if u]
+        return any(same_site(a, b) for a in ours for b in theirs)
+
+    def offer_link(self, req: dict, back: Callable[[dict], None]) -> bool:
+        """A link the browser hands over. True: a waiting download takes it, once it is checked (in a thread) that it
+        is the same file; if it isn't, `back(req)` gets it for the usual "Add download". False: nobody waits for it."""
+        urls = req.get("urls") or []
+        if len(urls) != 1 or req.get("kind") == Kind.MEDIA.value or \
+                not str(urls[0]).lower().startswith(("http://", "https://")):
+            return False
+        wanted = self._whose([i for i in self._waiting_items() if self._may_be_for(i, req)], req)
+        if not wanted:
+            return False
+
+        def look():
+            for item in wanted:
+                new = DownloadItem(url=urls[0], referer=req.get("referer") or "", cookies=req.get("cookies") or "",
+                                   cookie_url=req.get("cookie_url") or urls[0], user_agent=req.get("user_agent") or "",
+                                   public_only=item.public_only)
+                try:
+                    if same_file(item, new, self.settings) is not False and self._take_link(item, new, req):
+                        return
+                except Exception:  # noqa: BLE001 - never lose the link the person just clicked
+                    log.exception("checking a new link failed")
+            back(req)
+        threading.Thread(target=look, daemon=True, name="new-link").start()
+        return True
+
+    def _take_link(self, item: DownloadItem, new: DownloadItem, req: dict) -> bool:
+        with self.lock:
+            if item.id not in self._waiting or item.id in self.jobs:
+                return False                               # (stopped waiting meanwhile)
+            item.url, item.referer = new.url, new.referer or item.referer
+            item.cookies, item.cookie_url, item.user_agent = new.cookies, new.cookie_url, new.user_agent
+            item.kind = Kind.HTTP.value
+            item.final_url = item.page_url = item.etag = item.last_modified = ""   # (the bytes were compared)
+            item.resolved = True
+            if req.get("filename") and not item.segments and not item.filename_locked:
+                item.filename = sanitize_filename(os.path.basename(str(req["filename"]).replace("\\", "/")))
+                item.filename_locked = True
+                item.category = category_for(item.filename)
+        self.start(item.id)
         return True
 
     def refresh_link(self, item_id: str, new_url: str) -> None:
@@ -611,6 +845,13 @@ class DownloadManager:
             self._persist(item)
         self.start(item_id)
         return True
+
+    @contextlib.contextmanager
+    def together(self):
+        """Many changes written to the disk as one (Database.together). Phase 140b: this lock first, as everywhere else –
+        the Link Grabber took the database's first; a download moved to another folder at that moment could hang the app."""
+        with self.lock, self.db.together():
+            yield
 
     def move(self, item_id: str, delta: int) -> None:
         with self.lock:
@@ -810,12 +1051,22 @@ class DownloadManager:
                        if i.status == Status.QUEUED.value and i.id not in self.jobs]
             for item in waiting:
                 forced = item.id in self.forced
+                if forced and item.id in self.in_turn:      # (Phase 142: a playlist's videos, a few side by side)
+                    side = sum(j.item.playlist_id == item.playlist_id for j in self.jobs.values())
+                    if side >= max(1, self.settings.max_parallel):
+                        continue
+                if item.retry_at and not forced:            # (Phase 134: tried again when its time has come)
+                    if time.time() < item.retry_at:
+                        continue
+                    forced = item.retry_forced and not hold
                 conf = self.queue_conf(item.queue)
                 q = item.queue if conf else ""
                 limit = max(1, int(conf.get("max_parallel") or 1)) if conf else max(1, self.settings.max_parallel)
                 has_slot = running.get(q, 0) < limit
                 if forced or (not hold and self.queue_running_for(q) and has_slot):
                     self.forced.discard(item.id)
+                    self.in_turn.discard(item.id)
+                    item.retry_forced = forced
                     self._launch(item)
                     running[q] = running.get(q, 0) + 1
 
@@ -835,11 +1086,14 @@ class DownloadManager:
         job = Job(item=item)
         item.status = Status.DOWNLOADING.value
         item.error = ""
+        if item.retry_at:
+            item.retry_at, item.note = 0.0, ""
         job.thread = threading.Thread(target=self._worker, args=(job,), daemon=True,
                                       name=f"dl-{item.id[:6]}")
         self.jobs[item.id] = job
         if not self._queue_had_work:                     # a new run of the queue begins
             self._run_completed, self._run_interrupted = 0, False
+            self._run = {}
         self._queue_had_work = True
         job.thread.start()
         self._emit("started", item)
@@ -871,6 +1125,8 @@ class DownloadManager:
         if kind == Kind.HTTP.value and cls is HttpDownloader and is_ftp_url(job.item.url):
             cls = FtpDownloader                          # ftp:// links (Phase 26)
         engine = cls(job.item, self.settings, self.limiter, job.stop_event)
+        if isinstance(engine, MediaDownloader):
+            engine.same_video = lambda url: self._same_video(job.item, url)     # (Phase 134)
         job.engine = engine
         return engine.run()
 
@@ -914,8 +1170,18 @@ class DownloadManager:
         try:
             return self._run_engine(job, kind)
         except WebPageError as e:
+            if item.browser_stream:
+                streams.back_to_page(item)               # (expired: the next try reads the page again)
+                raise
+            if item.mirrors:
+                return self._next_mirror(job, e)
             return self._web_page_fallback(job, e.url)
         except DownloadError as e:
+            if item.browser_stream:
+                streams.back_to_page(item)
+                raise
+            if kind == Kind.HTTP.value and item.mirrors:
+                return self._next_mirror(job, e)
             # e.g. an Instagram/X/Reddit/Pinterest post with photos instead of a video
             if kind == Kind.MEDIA.value and is_gallery_url(item.page_url or item.url):
                 item.note = "No video – trying images…"
@@ -927,7 +1193,86 @@ class DownloadManager:
                 except DownloadError as ge:
                     item.kind = Kind.MEDIA.value
                     raise DownloadError(f"{e}  ·  Images: {ge}") from None
+            if kind == Kind.MEDIA.value:
+                return self._browser_stream(job, e, e)
             raise
+
+    # ---------------------------------------------- Phase 134: the stream the browser's player loaded (streams.py)
+    def _browser_stream(self, job: Job, why: DownloadError, say: DownloadError) -> str:
+        """The last way for a page nothing else could read. One video there → it is downloaded; several → the list is
+        kept and the person chooses. Never for protected (DRM) videos or links typed on the phone. `say`: the error when
+        there is nothing."""
+        item = job.item
+        if why.kind == "drm" or item.source == "remote" or item.public_only or job.stop_event.is_set():
+            raise say
+        page = item.page_url or item.url
+        found = item.streams
+        if not found and self.stream_source is not None and self.settings.browser_logins:
+            try:
+                found = self.stream_source(page) or []
+            except Exception:  # noqa: BLE001 - only a bonus
+                log.exception("asking the browser for its streams failed")
+        found = streams.candidates(found, self.settings) if found else []
+        item.streams = found
+        if not found:
+            raise say
+        if len(found) > 1:
+            raise DownloadError(f"Your browser plays {len(found)} videos on this page – right-click this download → "
+                                "\"Choose the video…\"") from None
+        before = (item.url, item.kind, item.filename, item.filename_locked, item.page_url, item.user_agent)
+        item.page_url = page
+        streams.apply(item, found[0])
+        item.note = "The stream your browser plays – its link expires soon"
+        self._emit("changed", item)
+        log.info("using the stream the browser loaded for %s", redact_url(page))
+        try:
+            return self._run_engine(job, item.kind)
+        except DownloadStopped:
+            raise
+        except DownloadError as e:
+            log.info("the browser's stream failed too: %s", e)
+            (item.url, item.kind, item.filename, item.filename_locked, item.page_url, item.user_agent) = before
+            item.stream_headers, item.browser_stream, item.final_url, item.note, item.segments = {}, False, "", "", []
+            raise say from None
+
+    def use_stream(self, item_id: str, stream: dict) -> None:
+        """The video the person chose from `item.streams`."""
+        with self.lock:
+            item = self.items.get(item_id)
+            if not item or item_id in self.jobs:
+                return
+            item.page_url = item.page_url or item.url
+            streams.apply(item, stream)
+            item.segments, item.part_path, item.downloaded, item.size = [], "", 0, None
+        self.start(item_id)
+
+    def _next_mirror(self, job: Job, first: DownloadError) -> str:
+        """Phase 134: the same file at another address (JDownloader: mirrors). Each one is compared with what is
+        already here, then continues it; the address you gave stays when none of them works."""
+        item = job.item
+        own = (item.url, item.final_url, item.etag, item.last_modified, item.note)
+        tried = 0
+        for url in item.mirrors:
+            if job.stop_event.is_set():
+                break
+            tried += 1
+            new = DownloadItem(url=url, referer=item.referer, cookies=item.cookies,
+                               cookie_url=item.cookie_url or own[0], public_only=item.public_only)
+            if same_file(item, new, self.settings) is False:
+                continue
+            item.url, item.final_url, item.etag, item.last_modified = url, "", "", ""
+            item.note = f"Going on from {site_key(host_of(url)) or 'the next address'}"
+            self._emit("changed", item)
+            try:
+                return self._run_engine(job, Kind.HTTP.value)
+            except DownloadStopped:
+                raise
+            except DownloadError as e:
+                log.info("the mirror %s failed too: %s", redact_url(url), e)
+        item.url, item.final_url, item.etag, item.last_modified, item.note = own
+        if job.stop_event.is_set():
+            raise DownloadStopped()
+        raise DownloadError(f"{first}  ·  {tried} other address{'es' if tried != 1 else ''} tried too") from None
 
     def _web_page_fallback(self, job: Job, page: str) -> str:
         from .resolvers import fetch_page, pdf_in_html
@@ -936,8 +1281,9 @@ class DownloadManager:
         try:
             final, html, status = fetch_page(page, self.settings, item)
             pdf = pdf_in_html(html, final) if status < 400 else None
+            person = wants_a_person(html, status)          # (Phase 134: said only when nothing else worked)
         except Exception:  # noqa: BLE001
-            pdf = None
+            pdf, person = None, False
         if pdf and pdf != page:
             item.page_url = item.page_url or page
             item.url, item.final_url, item.segments, item.part_path = pdf, "", [], ""
@@ -963,11 +1309,11 @@ class DownloadManager:
                 return self._run_engine(job, Kind.GALLERY.value)
             item.kind = Kind.HTTP.value
             item.note = ""
-            raise DownloadError(
+            return self._browser_stream(job, media_err, PersonCheckError() if person else DownloadError(
                 "This link opens a web page, not a file, and no video or document was found on it. "
                 "A news story? Right-click it → \"Save as article (PDF / EPUB)\". For the files on the page "
                 "use the Link Grabber"
-                + (f" (video check: {str(media_err)[:160]})" if str(media_err) else "")) from None
+                + (f" (video check: {str(media_err)[:160]})" if str(media_err) else "")))
 
     def _worker(self, job: Job) -> None:
         item = job.item
@@ -1012,11 +1358,14 @@ class DownloadManager:
             item.finished_at = time.time()
             # the login it was given isn't needed any more – don't keep it in udp.db (Phase 26)
             item.cookies = item.session_cookies = ""
+            item.streams = []
             item.archive_password = ""
         except ChecksumError as e:
             item.status = Status.FAILED.value
             item.error = str(e)
             event = "failed"
+        except AlreadyHere as e:                       # (Phase 134: the same video by another link)
+            event, other = "already_here", e.item
         except DownloadStopped:
             if job.reason.startswith("remove"):
                 event = "removed"
@@ -1027,9 +1376,13 @@ class DownloadManager:
                 item.status = Status.PAUSED.value
                 event = "paused"
         except DownloadError as e:
-            item.status = Status.FAILED.value
             item.error = str(e)
-            event = "failed"
+            if e.kind == "person_check" and self.browser_linked() and item.source != "remote" and not item.public_only:
+                item.status, event = Status.PAUSED.value, "needs_person"
+            elif self._try_later(item, e):
+                item.status, event = Status.QUEUED.value, "changed"
+            else:
+                item.status, event = Status.FAILED.value, "failed"
         except Exception as e:  # noqa: BLE001
             log.exception("download crashed")
             item.status = Status.FAILED.value
@@ -1039,17 +1392,66 @@ class DownloadManager:
             job.speed = 0.0
             with self.lock:
                 self.jobs.pop(item.id, None)
+                self._ending += 1
                 self.forced.discard(item.id)
-                if event == "completed":
+                if event in ("completed", "already_here"):
                     self._run_completed += 1
-                elif event in ("paused", "failed", "removed"):
+                elif event in ("paused", "failed", "removed", "needs_person"):
                     self._run_interrupted = True
-            if event == "removed":
-                self._finalize_remove(item, job.reason == "remove_delete")
-            else:
-                self._persist(item)
-                self._emit(event, item)
-            self._wake.set()
+                self._run.pop(item.id, None)
+                if event in ("completed", "failed", "paused", "needs_person"):
+                    self._run[item.id] = event
+                if event == "completed":
+                    item.retries = 0
+            try:
+                if event == "removed":
+                    self._finalize_remove(item, job.reason == "remove_delete")
+                elif event == "already_here":
+                    self._finalize_remove(item, False)
+                    self._emit(event, other)
+                else:
+                    if event == "needs_person":
+                        item.needs_person = True
+                        self.wait_for_link(item.id, self.CHECK_WAIT_S)
+                    self._persist(item)
+                    self._emit(event, item)
+            finally:
+                with self.lock:
+                    self._ending -= 1
+                self._wake.set()
+
+    def _try_later(self, item: DownloadItem, e: DownloadError) -> bool:
+        """Phase 134: a problem that usually goes away (no connection, a busy server) isn't a failure yet: the download
+        waits and is tried again, `RETRY_AFTER`."""
+        from . import explain
+        if not self.settings.auto_retry or item.kind not in (Kind.HTTP.value, Kind.MEDIA.value, Kind.GALLERY.value) or \
+                item.retries >= len(self.RETRY_AFTER):
+            return False
+        h = explain.explain(str(e), kind=item.kind)
+        if not (e.kind in ("network", "rate_limited") or (h is not None and h.key in ("offline", "rate_limited")) or
+                re.search(r"\bHTTP(?: Error)? 5\d\d\b", str(e), re.I)):
+            return False
+        item.retry_at = time.time() + self.RETRY_AFTER[item.retries]
+        item.retries += 1
+        item.note = f"{h.title if h else 'The server is busy'} – trying again by itself ({item.retries} of " \
+                    f"{len(self.RETRY_AFTER)})"
+        log.info("%s – trying again in %d s", redact_url(item.url), item.retry_at - time.time())
+        return True
+
+    def run_summary(self) -> tuple[str, str] | None:
+        """What the last run of the queue really did (run_message)."""
+        from . import explain
+        with self.lock:
+            ended = [(self.items[i], how) for i, how in self._run.items() if i in self.items]
+
+        def name(i: DownloadItem) -> str:
+            return i.filename or filename_from_url(i.url) or i.url
+
+        def of(how: str) -> list[DownloadItem]:
+            return [i for i, h in ended if h == how]
+        return run_message([name(i) for i in of("completed")],
+                           [(name(i), explain.short(i.error, kind=i.kind)) for i in of("failed")],
+                           [name(i) for i in of("needs_person")], [name(i) for i in of("paused")])
 
     # ============================================================= scheduler
     POWER_DELAY = 60                    # seconds to cancel "shut down / sleep when done"
@@ -1113,7 +1515,7 @@ class DownloadManager:
                     self.set_queue_running(name, what == "start", pause_running=True)
 
     def _check_queue_done(self) -> None:
-        if not self._queue_had_work or self.jobs:
+        if not self._queue_had_work or self.jobs or self._ending:    # (Phase 142: "all finished" came before the last "complete")
             return
         with self.lock:                           # (downloads waiting in a stopped named queue don't count)
             waiting = any(i.status == Status.QUEUED.value and (not self.queue_conf(i.queue) or

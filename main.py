@@ -89,6 +89,12 @@ def main() -> int:
                 json.dump({"error": f"PDF helper failed: {e.__class__.__name__}: {e}",
                            "trace": traceback.format_exc()[-2000:]}, f)
             return 1
+    if len(sys.argv) > 2 and sys.argv[1] == "--video-helper":   # Phase 137: decodes and plays for the Editor (vhelper.py)
+        from udp import vhelper_child
+        return vhelper_child.main(sys.argv[2])
+    if len(sys.argv) > 2 and sys.argv[1] == "--ytdlp-repair":   # Phase 134: a newer yt-dlp for a site that changed
+        from udp import heal
+        return heal.main(sys.argv[2])
     setup_logging()
     log = logging.getLogger("udp")
     from udp.engine.media_engine import use_updated_ytdlp
@@ -105,12 +111,14 @@ def main() -> int:
         args.append(a)
 
     # Single instance: if the app is already running, hand the links over and exit.
-    from udp.server import LocalServer, send_to_running
-    if send_to_running(settings.server_port, {"urls": args, "ask": True} if args else {"show": True}):
-        return 0
     # Phase 26: a second copy must never open the same udp.db, even if the running one doesn't answer yet
+    # Phase 132: the lock is asked first. Asking the running copy first cost every start 1.5 s: Windows lets a try to
+    # reach a port nobody listens on wait until its time is up
+    from udp.server import LocalServer, send_to_running
     from udp import system
     if not system.claim_single_instance(APP_ID):
+        if send_to_running(settings.server_port, {"urls": args, "ask": True} if args else {"show": True}):
+            return 0
         # (no "import time" here: it would make `time` local to all of main() and break started() below – the
         # module's own import is used; a test checks the app starts without an error)
         for _ in range(10):                          # (it may still be starting: try handing over a little longer)
@@ -181,6 +189,8 @@ def main() -> int:
     if not server.start_ipc():
         log.warning("private channel not available")
     manager.cookie_source = server.browsers.cookies_for          # logins from the browser (Phase 24)
+    manager.browser_linked = lambda: bool(server.browsers.browsers())     # Phase 134
+    manager.stream_source = server.browsers.streams_for          # Phase 134: the streams its player loaded
     win.grabber.browser_link = server.browsers                   # Phase 104: "Through my browser" in the Grabber
     if (settings.http_api or settings.api_enabled) and not server.start():
         log.warning("local HTTP port %s is busy", settings.server_port)
@@ -233,10 +243,13 @@ def main() -> int:
     else:
         QTimer.singleShot(3500, win.show_welcome)          # Phase 93: the first-run card, once
     QTimer.singleShot(8000, win.check_engine_updates)
+    if getattr(sys, "frozen", False):                       # 31 Dec 2026: "Update Rangvo" (udp/self_update.py)
+        QTimer.singleShot(1500, lambda: win.after_update(sys.argv[1:]))
 
     def started():                                   # Phase 77: the start time, for the log and Health
         crash.startup_seconds = round(time.perf_counter() - _T0, 2)
         log.info("started in %.2f s", crash.startup_seconds)
+        crash.step("the window is up")               # (Phase 132: for the crash report)
     QTimer.singleShot(0, started)
     if last_run is not None:
         QTimer.singleShot(1500, lambda: win.last_run_notice(last_run))
@@ -246,6 +259,9 @@ def main() -> int:
         bridge.add_request.emit({"urls": args, "ask": True})
 
     rc = app.exec()
+    crash.step("closing")
+    from udp.gui import print_job
+    print_job.wait_all()                                     # (Phase 131: the printer's driver finishes its job)
     # Phase 109: any mpv still open stops while Qt is still here
     from udp import mpv_setup
     mpv_setup.stop_all()
@@ -326,6 +342,39 @@ def selftest(win, server) -> int:
             raise RuntimeError("no picture")
         return __import__("av").__version__
     check("video compositor (PyAV)", compositor)
+
+    def video_helper():
+        """Phase 132: the helper process really starts from this program, paints a picture of a video and makes an
+        export – in the built .exe this can fail although every test from source passes."""
+        import subprocess
+        import tempfile
+        from udp import converter, vcomp, vedit, vhelper
+        from udp.tools import ffmpeg_exe
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            clip = os.path.join(d, "clip.mp4")
+            subprocess.run([ffmpeg_exe(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=320x180:r=25:d=2",
+                            "-f", "lavfi", "-i", "sine=d=2", "-pix_fmt", "yuv420p", "-c:a", "aac", clip], check=True,
+                           timeout=60, creationflags=0x08000000 if os.name == "nt" else 0)
+            p = vedit.Project.new()
+            m = vedit.probe(clip)
+            p.media[m.id] = m
+            p.place(m.id, p.tracks_of("video")[-1].id, 0.0)
+            here, got, there = vcomp.OPENED[0], [], threading.Event()
+            h = vhelper.Helper()
+            try:
+                h.painter(0, lambda img, _req: (got.append(img), there.set())).request(p, 1.0, 64, 36)
+                there.wait(60)
+            finally:
+                h.close(5.0)
+            if not got or got[0] is None or got[0].pixelColor(32, 18).red() < 200:
+                raise RuntimeError("no picture came back from the helper")
+            out = vedit.export(p, os.path.join(d, "out.mp4"), size=(320, 180))
+            if converter.probe_media(out).duration < 1.5:
+                raise RuntimeError("the export is too short")
+            if vcomp.OPENED[0] != here:
+                raise RuntimeError("the video was decoded in the app's own process")
+        return "picture and export made in the helper process"
+    check("video helper and export", video_helper)
 
     def speech():                                       # (Phase 56: voice detection runs; Whisper models are optional)
         import numpy as np

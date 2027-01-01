@@ -71,12 +71,12 @@ def test_longer_paragraph_wraps_in_its_box(tmp_path):
     src = invoice(tmp_path / "inv.pdf")
     s = pe.EditSession(src)
     cust = find(pe.text_blocks(s.doc, 0), "Customer")
-    long = "Customer: Tanmoy Khatua, Service Engineer, Mehra Eyetech Pvt Ltd, Salt Lake Sector V, Kolkata 700091"
+    long = "Customer: Rahul Example, Service Engineer, Sample Optics Pvt Ltd, Park Street Plot 5, Kolkata 700001"
     r = pe.replace_text(s.doc, cust, long, color="#c00000", bold=True)
     assert r.x1 <= cust.rect[2] + 20 and r.height > 20                     # wrapped inside the width
     got = " ".join(s.doc[0].get_textbox(r + (-2, -2, 2, 2)).split())
-    assert "Mehra Eyetech Pvt Ltd" in got and "700091" in got
-    b = next(b for b in pe.text_blocks(s.doc, 0) if "Mehra" in b.text)
+    assert "Sample Optics Pvt Ltd" in got and "700001" in got
+    b = next(b for b in pe.text_blocks(s.doc, 0) if "Sample" in b.text)
     assert b.color == "#c00000" and b.bold
 
 
@@ -112,7 +112,7 @@ def test_pictures_move_resize_swap_delete(tmp_path):
     assert pe.hit(s.doc, 0, 150, 150).xref == item.xref
     pe.move_image(s.doc, item, (50, 400, 200, 500))
     [moved] = [i for i in pe.images(s.doc, 0) if i.width > 1]
-    assert fitz.Rect(moved.rect) == fitz.Rect(50, 400, 200, 500)
+    assert all(abs(a - b) < 0.001 for a, b in zip(moved.rect, (50, 400, 200, 500)))   # (30 Dec 2026: moved in place, not placed anew)
     pix = s.doc[0].get_pixmap(dpi=72)
     assert pix.pixel(120, 450)[:3] == (255, 0, 0) and pix.pixel(250, 200)[:3] == (255, 255, 255)
     pe.replace_image(s.doc, moved, str(tmp_path / "blue.png"))

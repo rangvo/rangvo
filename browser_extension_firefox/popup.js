@@ -16,6 +16,17 @@ async function activeTab() {
   return tab;
 }
 
+// Phase 134: what this tab's player loaded, with the headers it sent (they go to the app with the link)
+async function stored(tab) {
+  const key = `media_${tab.id}`;
+  return (await ext.storage.session.get(key))[key] || [];
+}
+
+function seen(list, tab) {
+  return list.map(m => ({ url: m.url, type: m.type, size: m.size, referer: m.referer || "", origin: m.origin || "",
+                          title: tab.title || "" }));
+}
+
 async function init() {
   // settings
   const c = { ...DEFAULTS, ...(await ext.storage.local.get(DEFAULTS)) };
@@ -34,7 +45,12 @@ async function init() {
   const tab = await activeTab();
   siteButton(tab);
   $("video").onclick = async () => {
-    await ext.runtime.sendMessage({ type: "send", urls: [tab.url], extra: { kind: "media", referer: tab.url, ask: true } });
+    await ext.runtime.sendMessage({ type: "send", urls: [tab.url],
+      extra: { kind: "media", referer: tab.url, ask: true, streams: seen(await stored(tab), tab) } });
+    window.close();
+  };
+  $("pick").onclick = async () => {
+    await ext.runtime.sendMessage({ type: "pick-start" });
     window.close();
   };
   $("grab").onclick = async () => {
@@ -47,8 +63,7 @@ async function init() {
   };
 
   // detected media
-  const key = `media_${tab.id}`;
-  const list = (await ext.storage.session.get(key))[key] || [];
+  const list = await stored(tab);
   const ul = $("media");
   if (list.length) ul.innerHTML = "";
   for (const m of list) {
@@ -69,7 +84,7 @@ async function init() {
     b.onclick = async () => {
       const stream = /stream/i.test(m.type);
       await ext.runtime.sendMessage({ type: "send", urls: [m.url],
-        extra: { kind: stream ? "media" : null, referer: tab.url, ask: true } });
+        extra: { kind: stream ? "media" : null, referer: tab.url, ask: true, streams: seen([m], tab) } });
       window.close();
     };
     li.append(info, b);

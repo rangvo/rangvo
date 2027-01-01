@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
                                QPlainTextEdit, QPushButton, QSpinBox, QToolButton, QVBoxLayout,
                                QWidget)
 
+from shiboken6 import isValid
+
 from ..config import Settings
 from ..converter import PRESETS
 from ..detect import detect_kind
@@ -31,6 +33,8 @@ class AddDialog(QDialog):
         self.s = settings
         self.extra = extra or {}
         self._kinds: dict[str, str] = {}
+        self._streams: dict[str, list] = {}              # Phase 134: link -> what the page's player loaded
+        self.note_request(self.extra)
         self.setWindowTitle("Add download")
         self.setWindowIcon(theme.icon("download", theme.ACCENT))
         self.resize(640, 0)
@@ -46,6 +50,12 @@ class AddDialog(QDialog):
         self.urls.setFixedHeight(90)
         self.urls.setPlainText(text)
         self.detect_label = QLabel("", objectName="hint")
+        # Phase 134: several links to one file – the first is used, the others take over when it fails
+        self.mirror_box = QCheckBox("These links are the same file – use the others if the first one fails")
+        self.mirror_box.setToolTip("One download with several addresses")
+        self.mirror_box.setVisible(False)
+        self._mirror_by_hand = False
+        self.mirror_box.clicked.connect(lambda _on: setattr(self, "_mirror_by_hand", True))
         self._debounce = QTimer(self, singleShot=True, interval=350)
         self._debounce.timeout.connect(self._detect)
         self.urls.textChanged.connect(self._debounce.start)
@@ -123,6 +133,11 @@ class AddDialog(QDialog):
         for key, (label, _e, _k) in PRESETS.items():
             self.convert.addItem(label, key)
         af.addRow("Convert after", self.convert)
+        # 30 Dec 2026 (the owner couldn't decide, so both): stay on the page you are on, or see the download start
+        self.go_there = QCheckBox("Open the Downloads page afterwards")
+        self.go_there.setChecked(bool(getattr(settings, "downloads_after_add", False)))
+        self.go_there.setToolTip("Off: you stay on your page")
+        self.added = 0
         self.adv.setVisible(False)
         self.adv_toggle.toggled.connect(self._toggle_adv)
 
@@ -139,7 +154,7 @@ class AddDialog(QDialog):
         cancel.clicked.connect(self.reject)
         later = QPushButton(theme.icon("playlist-plus"), "Add to queue")
         later.clicked.connect(lambda: self._accept(False))
-        now = QPushButton(theme.icon("download", "#ffffff"), "Download now", objectName="primary")
+        now = QPushButton(theme.icon("download", "ON_ACCENT"), "Download now", objectName="primary")
         now.setDefault(True)
         now.clicked.connect(lambda: self._accept(True))
         for b in (cancel, later, now):
@@ -155,12 +170,29 @@ class AddDialog(QDialog):
         lay.addWidget(self.rights)
         lay.addWidget(self.urls)
         lay.addWidget(self.detect_label)
+        lay.addWidget(self.mirror_box)
         lay.addLayout(form)
         lay.addWidget(self.adv)
+        lay.addWidget(self.go_there)
         lay.addLayout(btns)
         self._detect()
 
     # ---------------------------------------------------------------------
+    def note_request(self, extra: dict | None) -> None:
+        """Phase 134: a request from the browser says that its link is a video page, and what the player there loaded."""
+        for u in (extra or {}).get("urls") or []:
+            if extra.get("kind") == Kind.MEDIA.value:
+                self._kinds[u] = Kind.MEDIA.value
+            if extra.get("streams"):
+                self._streams[u] = list(extra["streams"])
+
+    @staticmethod
+    def _look_like_mirrors(urls: list[str]) -> bool:
+        """The same file name on different websites."""
+        from ..utils import filename_from_url, site_key
+        names = {(filename_from_url(u) or "").lower() for u in urls}
+        return len(names) == 1 and "." in next(iter(names)) and len({site_key(u) for u in urls}) == len(urls)
+
     def _toggle_adv(self, on):
         self.adv.setVisible(on)
         self.adjustSize()
@@ -179,6 +211,10 @@ class AddDialog(QDialog):
 
     def _detect(self):
         urls = self.url_list()
+        if urls and self._sites_coming():            # Phase 140: (a link pasted right after the start held the window 1.4 s)
+            self.detect_label.setText("Checking the link…")
+            QTimer.singleShot(60, self._detect_again)
+            return
         if urls[:1] != [getattr(self, "_info_for", None)] and hasattr(self, "info_label"):
             self.info_label.setText("")              # the info shown was for another link
             self.info_label.setVisible(False)
@@ -196,7 +232,25 @@ class AddDialog(QDialog):
         media = counts["media"]
         self.quality_row.setEnabled(media > 0)
         self.info_btn.setEnabled(media == 1 and len(urls) == 1)
+        files = [u for u, k in self._kinds.items() if k == Kind.HTTP.value and u.lower().startswith(("http://", "https://"))]
+        several = len(files) > 1 and len(files) == len(urls)
+        self.mirror_box.setVisible(several)
+        if not self._mirror_by_hand or not several:
+            self.mirror_box.setChecked(several and self._look_like_mirrors(files))
         self.filename.setEnabled(len(urls) <= 1 and counts["torrent"] == 0 and counts["gallery"] == 0)
+
+    def _sites_coming(self) -> bool:
+        """The list of video sites is just being read in the background (idle_work.WarmFiles)."""
+        warm = getattr(getattr(self.parent(), "idle", None), "warm", None)
+        if warm is None or not warm.loading("sites"):
+            return False
+        if "sites" not in warm.wanted:
+            warm.want("sites")
+        return True
+
+    def _detect_again(self):
+        if isValid(self) and self.isVisible():
+            self._detect()
 
     def _open_torrent(self):
         from pathlib import Path
@@ -256,11 +310,11 @@ class AddDialog(QDialog):
             except ValueError as e:
                 QMessageBox.warning(self, "Checksum", str(e))
                 return
-        dups = [u for u in urls if self.m.find_by_url(u)]
+        dups = [u for u in urls if self.m.find_same(u)]        # (Phase 134: also the same video by another link)
         if dups:
             r = QMessageBox.question(self, "Already in the list",
                                      f"{len(dups)} link(s) are already in your download list.\n"
-                                     "Add them again?", QMessageBox.Yes | QMessageBox.No)
+                                     "Download again? The file you have stays as it is.", QMessageBox.Yes | QMessageBox.No)
             if r != QMessageBox.Yes:
                 urls = [u for u in urls if u not in dups]
                 if not urls:
@@ -271,6 +325,9 @@ class AddDialog(QDialog):
             os.makedirs(folder, exist_ok=True)
         name = sanitize_filename(self.filename.text()) if (self.filename.text().strip() and len(urls) == 1) else ""
         from ..utils import looks_like_file_url
+        mirrors: list[str] = []
+        if self.mirror_box.isChecked() and len(urls) > 1:          # (Phase 134: one download with several addresses)
+            urls, mirrors = urls[:1], urls[1:]
         for u in urls:
             kind = self._kinds.get(u) or detect_kind(u)
             art_fmt = ""
@@ -279,7 +336,7 @@ class AddDialog(QDialog):
                 kind, art_fmt = Kind.ARTICLE.value, self.article_fmt.currentData()
             self.m.add(
                 u, start_now=start_now, kind=kind, article_format=art_fmt,
-                filename=name or None,
+                again=u in dups, filename=name or None, mirrors=mirrors, streams=self._streams.get(u) or [],
                 save_dir=folder or None,
                 media_format=self.quality.currentData() if kind == Kind.MEDIA.value else "",
                 connections=self.connections.value(),
@@ -294,8 +351,11 @@ class AddDialog(QDialog):
                 auto_extract=self.extract.isChecked(),
                 convert_preset=self.convert.currentData() or "",
             )
-        if not getattr(self.s, "rights_note_seen", False):
+        self.added = len(urls)
+        go = self.go_there.isChecked()
+        if not getattr(self.s, "rights_note_seen", False) or go != bool(getattr(self.s, "downloads_after_add", False)):
             self.s.rights_note_seen = True
+            self.s.downloads_after_add = go
             try:
                 from .. import config
                 config.save(self.s)

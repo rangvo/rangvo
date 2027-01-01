@@ -111,7 +111,7 @@ def forward(msg: dict, wait: float = 30.0) -> dict:
     """Pass one message to the running app (starting it when needed)."""
     from . import APP_ID, ipc
     cmd = msg.get("cmd")
-    if cmd not in ("ping", "add", "grab", "show", "article"):            # ("article": Phase 37)
+    if cmd not in ("ping", "add", "grab", "show", "article", "take"):    # ("article": Phase 37, "take": 142)
         return {"error": "unknown request"}
     # (the extension can't claim to be a trusted door, and can't pick a folder outside the download folder)
     msg = {k: v for k, v in msg.items() if not str(k).startswith("_") and k != "folder"}
@@ -162,11 +162,14 @@ def link(fin, fout, first: dict) -> int:
                     pass
                 continue
             req = json.loads(conn.recv_bytes(MAX_MESSAGE).decode("utf-8"))
-            if not isinstance(req, dict) or req.get("cmd") not in ("cookies", "page"):
+            if not isinstance(req, dict) or req.get("cmd") not in ("cookies", "page", "streams", "pick"):
                 conn.send_bytes(json.dumps({"id": req.get("id") if isinstance(req, dict) else None,
                                             "error": "unknown request"}).encode())
                 continue
-            write_message(fout, {"cmd": req["cmd"], "id": req.get("id"), "url": str(req.get("url", ""))[:8000]})
+            out = {"cmd": req["cmd"], "id": req.get("id"), "url": str(req.get("url", ""))[:8000]}
+            if req["cmd"] == "pick":                       # (Phase 142: which Find Files result the file belongs to)
+                out["token"] = str(req.get("token", ""))[:80]
+            write_message(fout, out)
             end = time.monotonic() + (44.0 if req["cmd"] == "page" else 3.5)   # (the app waits 45 s / 4 s)
             reply = None
             while reply is None and time.monotonic() < end:

@@ -4,11 +4,10 @@ Navigation is grouped by what you want to do, so every page has one clear job:
 
   DOWNLOAD        Downloads · Link Grabber · Find Files
   CONVERT & EDIT  Video & Audio · Images
-  RECORD          Screen Recorder
   WATCH & READ    Player · Library & Reader
 
 Each page has a header (title + one-line explanation) and only its own buttons. Settings and
-About sit at the bottom of the navigation. Ctrl+1…8 switch pages (Find Files: Ctrl+9 since Phase 106 – Ctrl+K before,
+About sit at the bottom of the navigation. Ctrl+1…9 switch pages in the menu's order (Phase 141; Find Files had Ctrl+9 – Ctrl+K before 106,
 added in Phase 29 without moving the numbers of the other pages; Ctrl+K opens Find anything now).
 """
 from __future__ import annotations
@@ -18,13 +17,17 @@ import html
 import logging
 import os
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Slot
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
                                QSizePolicy, QStackedWidget, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
-from .. import APP_NAME, COPYRIGHT, HOME_PAGE, RELEASE, __version__, config, packs
+from shiboken6 import isValid
+
+from .. import APP_NAME, COPYRIGHT, HOME_PAGE, RELEASE, __version__, config, crash, packs
+from .. import extra_tab
+from .. import plugins as private_plugins
 from ..converter import ConverterQueue
 from ..detect import detect_kind
 from ..grabber import links_from_text
@@ -32,7 +35,7 @@ from ..formats import IMAGE_INPUT_EXTS as IMAGE_EXTS
 from ..manager import DownloadManager
 from ..formats import BOOK_EXTS
 from ..utils import CATEGORIES, extract_urls, human_speed, looks_like_file_url
-from . import theme
+from . import drops, theme
 from .add_dialog import AddDialog
 from .bridge import Bridge, run_in_thread
 from .converter_tab import ConverterTab
@@ -64,15 +67,17 @@ NAV = [
         ("pdf", "PDF Tools", "file-pdf-box",
          "Edit text & pictures, organise pages, merge, split, compress, convert, OCR, protect, redact, compare."),
     ]),
-    ("RECORD", [
-        ("recorder", "Screen Recorder", "record-rec", "Record the screen, an area or a window, with sound and webcam."),
-    ]),
     ("WATCH & READ", [
         ("player", "Player", "play-circle-outline", "Play videos and music."),
         ("library", "Library & Reader", "bookshelf",
          "Your books, PDFs and comics – read, annotate, fill forms, listen, sync."),
     ]),
 ]
+
+
+_TAB = extra_tab.tab()                    # 31 Dec 2026: a page only some copies have, at its place in the menu
+if _TAB:
+    NAV.insert([g for g, _items in NAV].index(_TAB.BEFORE), _TAB.NAV)
 
 
 PAGE_MARGINS = (24, 16, 24, 12)          # Phase 67: room around every page
@@ -95,7 +100,8 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(theme.app_icon())
-        self.resize(1320, 820)
+        scr = QGuiApplication.primaryScreen()
+        self.resize(*self.first_size(scr.availableGeometry().size() if scr is not None else None))
         self.setAcceptDrops(True)
 
         # pages that exist from the start (they receive events); the rest are built on first use
@@ -105,6 +111,7 @@ class MainWindow(QMainWindow):
         self.downloads.convert_requested.connect(self.open_converter_with)
         self.downloads.selection_changed.connect(self._update_actions)
         self.downloads.find_moved_requested.connect(self.find_moved_files)     # 2.45.1
+        self.downloads.renamed.connect(self._file_renamed)                     # Phase 139
         self.downloads.open_requested.connect(self.open_file_in_app)
         self.downloads.batch_requested.connect(self.open_files_batch)   # Phase 44: album tags / many books
         self.grabber.count_changed.connect(self._grabber_count)
@@ -115,12 +122,20 @@ class MainWindow(QMainWindow):
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # (Phase 99: folded, a stray scroll bar showed)
         self.nav.installEventFilter(self)              # Phase 106: letters typed on the menu go to Find anything
         self.nav.viewport().installEventFilter(self)   # 106.1: the marks put right after each click
+        from .side_menu import Edge, NavKeys, NavMark  # Phase 138: shortcuts shown, a gliding mark, the hidden menu
+        self.nav.setItemDelegate(NavKeys(self.nav))
+        self.nav_mark = NavMark(self.nav)
         self.stack = QStackedWidget()
         self.pages: dict[str, QWidget] = {}
         self.page_widgets: dict[str, QWidget] = {}
+        self._list_again: bool | None = None     # Phase 140: _rebuild_downloads
+        self._half_pages: dict = {}              # Phase 140: pages idle time has begun to make
+        self._notes: dict[str, QLabel] = {}               # (Phase 132: "Opening …" on a page still being loaded)
         self.nav_items: dict[str, QListWidgetItem] = {}
         self.headers: dict[str, QWidget] = {}
         self._was_maximized = False
+        self.private_plugins = private_plugins.discover()  # Phase 124.5: pages from the private plug-ins folder
+        private_plugins.extend_nav(NAV, self.private_plugins)
         self._build_nav()
         self.apply_packs(switch=False)                     # Phase 74: pages of packs not chosen leave the sidebar
         self.nav.currentItemChanged.connect(self._nav_changed)
@@ -184,11 +199,16 @@ class MainWindow(QMainWindow):
         self.fold_b.setToolTip("Fold the menu")
         self.fold_b.clicked.connect(self._fold_clicked)
         self.fold_b.hide()
+        self.hide_b = QToolButton(icon=theme.icon("dock-left", "NAV_TEXT"))      # Phase 138
+        self.hide_b.clicked.connect(lambda: self.set_menu_hidden(not self.s.menu_hidden))
+        self.brand_lay.addWidget(self.hide_b)
         self.brand_lay.addWidget(self.fold_b)               # (open menu: beside the name; folded: at the foot)
         sl.addWidget(foot)
         self._nav_compact = False
         side.setFixedWidth(210)
         self.side_nav = side
+        self._menu_away = False                             # (Phase 138: full screen, focus mode)
+        self.body_lay = bl
         bl.addWidget(side)
         right = QWidget()                                   # Phase 93: the page, and the next-step bar under it
         rl = QVBoxLayout(right)
@@ -199,7 +219,9 @@ class MainWindow(QMainWindow):
         self.next_bar = NextStepBar(self.open_file_in_app)
         rl.addWidget(self.next_bar)
         bl.addWidget(right, 1)
+        self.edge = Edge(self, body)
         self.setCentralWidget(body)
+        self._show_menu()
 
         self._build_statusbar()
         self._build_tray()
@@ -208,6 +230,7 @@ class MainWindow(QMainWindow):
         bridge.convert_event.connect(self._on_convert_event)
         bridge.add_request.connect(self.handle_add_request)
         bridge.grab_request.connect(self.open_grabber_with)
+        bridge.take_request.connect(self.handle_take_request)          # Phase 142
         bridge.show_window.connect(self.bring_to_front)
         manager.subscribe(lambda ev, it: bridge.download_event.emit(ev, it))
         converter.subscribe(lambda ev, job: bridge.convert_event.emit(ev, job))
@@ -236,14 +259,20 @@ class MainWindow(QMainWindow):
         self.start_idle_work()                             # Phase 92: pages made ahead, freezes noticed
 
     # ---- Phase 92: smooth on an ordinary CPU
-    IDLE_ORDER = ("video", "video:editor", "pdf", "library", "player", "images", "search", "grabber", "recorder")
+    IDLE_ORDER = ("video", "video:editor", "pdf", "library", "player", "images", "search", "grabber", *(_TAB.PACK["pages"] if _TAB else ()))
 
     def start_idle_work(self) -> None:
         import os
-        from .idle_work import FreezeWatch, IdleBuilder
+        import sys
+        from .idle_work import FreezeWatch, IdleBuilder, warm_parts
+        # Phase 140: while a thread of the app was busy (reading folders, loading parts), the window got its turn only every
+        # 5 ms, at each of hundreds of steps – a section of Settings took 0.2 s instead of 0.02. Now every millisecond.
+        sys.setswitchinterval(0.001)
         self.idle = None
         if getattr(self.s, "prebuild_pages", True) and not os.environ.get("UDP_NO_IDLE_BUILD"):
-            self.idle = IdleBuilder([(k, (lambda k=k: self._prebuild(k))) for k in self.IDLE_ORDER], self)
+            from .gc_guard import settle                 # (Phase 140: what was loaded, then the pages, set aside)
+            self.idle = IdleBuilder([("settle", settle), *((k, (lambda k=k: self._prebuild(k))) for k in self.IDLE_ORDER),
+                                     ("settle", settle)], self, warm=warm_parts())
         self.freeze_watch = None
         if not os.environ.get("UDP_NO_FREEZE_WATCH"):
             self.freeze_watch = FreezeWatch()
@@ -253,9 +282,18 @@ class MainWindow(QMainWindow):
         if key == "video:editor":
             vp = self.page_widgets.get("video")
             return bool(vp is not None and hasattr(vp, "prebuild") and vp.prebuild())
-        if key in self.page_widgets or key not in self.pages or not packs.page_shown(self.s, key):
-            return False
-        self.page(key)
+        steps = self._half_pages.get(key)                 # (Phase 140: one piece at a time)
+        if steps is None:
+            if key in self.page_widgets or key not in self.pages or not packs.page_shown(self.s, key):
+                return False
+            steps = self._half_pages[key] = self._page_steps(key)
+        try:
+            next(steps)
+        except StopIteration:
+            self._half_pages.pop(key, None)
+        except Exception:
+            self._half_pages.pop(key, None)                  # (opening the page starts afresh, and says what is wrong)
+            raise
         return True
 
     def _settings_repaired_note(self):
@@ -322,22 +360,17 @@ class MainWindow(QMainWindow):
                 self.show_page(self.first_page())
 
     def need_pack(self, pack_id: str) -> bool:
-        """A page or a file needs a pack that isn't chosen: ask to add it (True = it is chosen now)."""
+        """A job needs a pack that isn't chosen. 30 Dec 2026 (the owner: "a tool that is switched off hides its page, not its
+        function … the side menu never changes unless he changes it himself"): it simply works, nothing is asked and
+        nothing is added (before: "Add it now?" – and Yes put the pack's pages into the menu for good)."""
         if packs.is_chosen(self.s, pack_id):
             return True
         p = packs.BY_ID[pack_id]
-        if QMessageBox.question(self, "Add a feature pack",
-                                f"This is part of the {p.name} pack ({p.what.lower()}), which isn't chosen.\n\n"
-                                "Add it now?") != QMessageBox.Yes:
-            return False
-        self.s.packs = packs.normalise([*packs.chosen(self.s), pack_id])
-        if set(self.s.packs) == set(packs.ALL):
-            self.s.packs = []
-        config.save(self.s)
-        self.apply_packs(switch=False)
         if not packs.missing(pack_id).ready:
             self.statusBar().showMessage(f"{p.name}: some parts aren't installed yet – Settings → Features & "
                                          "engines → Get what the ticked packs need.", 15000)
+        else:
+            self.statusBar().showMessage(f"{p.name} is open for this job – your menu stays as it is.", 8000)
         return True
 
     # ---- Phase 75: Copy text from the screen
@@ -384,6 +417,21 @@ class MainWindow(QMainWindow):
             return
         from .welcome import show_once
         show_once(self)
+
+    def after_update(self, argv: list[str]) -> None:
+        """31 Dec 2026, "Update Rangvo" (udp/self_update.py): the first start of a new version tells the change-over that all is well; a new
+        version that didn't start is said in plain words; an ordinary start throws the old version away."""
+        from .. import self_update
+        if "--after-update" in argv:
+            self_update.started()
+            self.statusBar().showMessage(f"{APP_NAME} is up to date now: {RELEASE} (build {__version__}). "
+                                         "What is new: Settings → Updates & health.", 30000)
+        elif "--update-failed" in argv:
+            box = QMessageBox(QMessageBox.Information, APP_NAME, self_update.why_failed(), QMessageBox.Ok, self)
+            box.setAttribute(Qt.WA_DeleteOnClose)
+            box.open()
+        else:
+            run_in_thread(self_update.tidy)
 
     def check_engine_updates(self) -> None:
         """At start: the engine update rule (Settings → Features & engines). Auto = install newer tested versions in
@@ -503,6 +551,9 @@ class MainWindow(QMainWindow):
         if key == "player":
             act("Picture in picture", "picture-in-picture-bottom-right", lambda: lm.pip(not lm.in_pip), lm.in_pip)
         m.addSeparator()
+        menu_key = self._key_of("app.menu")                 # Phase 138
+        act("Show the side menu" + (f"  ({menu_key})" if menu_key else ""), "dock-left",
+            lambda: self.set_menu_hidden(not self.s.menu_hidden), not self.s.menu_hidden)
         act("Reset the whole layout", "restore", lm.reset)
 
     def layout_changed(self) -> None:
@@ -513,34 +564,45 @@ class MainWindow(QMainWindow):
         if getattr(self, "fold_b", None) is not None:
             self.update_nav_fold()
 
-    def _make_page(self, key: str) -> QWidget:
+    def _make_page(self, key: str):
+        """The page's widget (the generator's result). Phase 140: the big ones in steps – a `yield` is where the window may
+        answer in between."""
         if key == "downloads":
             return self.downloads
         if key == "grabber":
             return self.grabber
         if key == "search":
             from .finder_page import FinderPage
-            return FinderPage(self.m, self.s, library=self.library)     # (Phase 105: "In your Library")
+            p = FinderPage(self.m, self.s, library=self.library, in_steps=True)     # (Phase 105: "In your Library")
+            while p.make_more():
+                yield
+            p.browsers = lambda: self.grabber.browser_link       # Phase 142
+            return p
         if key == "video":
             from .video_editor import VideoPage
-            vp = VideoPage(self.converter_tab, self.s)
+            vp = VideoPage(self.converter_tab, self.s, in_steps=True)
+            while vp.make_more():
+                yield
+            vp.not_here.connect(self._not_for_this_page)         # (30 Dec 2026)
             vp.tabs.currentChanged.connect(lambda _i: self.update_nav_fold())   # Phase 89: Editor → folded menu
             return vp
         if key == "images":
             from .images_page import ImagesPage
-            return ImagesPage(self.s)
-        if key == "recorder":
-            from .recorder_page import RecorderPage
-            p = RecorderPage(self.s)
-            p.recording_done.connect(lambda path: self.tray_message("Recording saved", os.path.basename(path)))
-            p.recording_done.connect(lambda path: getattr(self.s, "next_steps", True)
-                                     and self.next_bar.offer(path, "recording"))
+            p = ImagesPage(self.s, in_steps=True)
+            while p.make_more():
+                yield
+            p.not_here.connect(self._not_for_this_page)
             return p
+        if _TAB and key in _TAB.PACK["pages"]:
+            return _TAB.make_page(self)
         if key == "player":
             from .player_page import PlayerPage
-            p = PlayerPage(self.s)
+            p = PlayerPage(self.s, in_steps=True)
+            while p.make_more():
+                yield
             p.immersive.connect(self._player_immersive)
             p.pip_requested.connect(lambda on: self.layouts.pip(on))
+            p.not_here.connect(self._not_for_this_page)       # (30 Dec 2026)
             self.m.release_hooks.append(p.release_files)
             p.convert_requested.connect(self.open_converter_with)
             p.burn_subs_requested.connect(self.open_burn_subtitles)
@@ -548,20 +610,30 @@ class MainWindow(QMainWindow):
             return p
         if key == "library":
             from .library_page import LibraryPage
-            p = LibraryPage(self.s, self.library())
+            p = LibraryPage(self.s, self.library(), in_steps=True)
+            while p.make_more():
+                yield
             p.pdf_tools.connect(self._pdf_from_reader)          # (Phase 109.5: with the way back)
             p.open_in_app.connect(self.open_file_in_app)       # Phase 42: shared "act on this file" verbs
             p.batch_requested.connect(self.open_files_batch)   # Phase 44: convert several books at once
             p.find_files.connect(self.find_free_copy)          # Phase 47: "Find a free copy"
+            p.world_details.free.m = self.m                    # 30 Dec: … found, loaded and put on the shelf in place
+            p.world_details.free.may_open_finder = lambda: packs.page_shown(self.s, "search")
             p.view_changed.connect(lambda: self.update_nav_fold())   # Phase 110: the menu folds while a book is open
             p.reader_focus.connect(self._reader_focus)         # Phase 110: focus mode – only the page
             self.m.release_hooks.append(p.release_files)
             return p
         if key == "pdf":
             from .pdf_page import PdfToolsPage
-            p = PdfToolsPage(self.s)
+            p = PdfToolsPage(self.s, in_steps=True)
+            while p.make_more():
+                yield
+            p.not_here.connect(self._not_for_this_page)       # (30 Dec 2026)
             p.back_requested.connect(self._back_to_reader)    # Phase 109.5: "← Back to the Reader"
             return p
+        w = private_plugins.make_page(self.private_plugins, key, self)    # Phase 124.5
+        if w is not None:
+            return w
         raise KeyError(key)
 
     def _pdf_from_reader(self, path: str, tool: str) -> None:
@@ -586,18 +658,78 @@ class MainWindow(QMainWindow):
     def page(self, key: str) -> QWidget:
         """The page widget (built the first time it is needed)."""
         if key not in self.page_widgets:
-            holder = self.pages[key]
-            lay = holder.layout()
-            lay.setContentsMargins(*PAGE_MARGINS)
-            head = self._header(key)
-            self.headers[key] = head
-            lay.addWidget(head)
-            w = self._make_page(key)
-            lay.addWidget(w, 1)
-            self.page_widgets[key] = w
-            if key == "video":
-                self._tabs_in_header(head, w.tabs)
+            steps = self._half_pages.pop(key, None) or self._page_steps(key)
+            for _ in steps:                            # (begun in idle time already: only what is left)
+                pass
         return self.page_widgets[key]
+
+    def _page_steps(self, key: str):
+        """Phase 140: making a page, a piece at a time (idle time takes one piece, `page` all that are left)."""
+        holder = self.pages[key]
+        crash.step(f"making the page {key}")          # Phase 132: for the crash report
+        work = self._make_page(key)
+        w = None
+        while w is None:
+            with theme.building():
+                try:
+                    next(work)
+                except StopIteration as done:
+                    w = done.value
+                    theme.style_lists(w)
+            yield
+        lay = holder.layout()
+        self._opening_note(key, False)
+        lay.setContentsMargins(*PAGE_MARGINS)
+        head = self._header(key)
+        lay.addWidget(head)
+        lay.addWidget(w, 1)
+        self.headers[key] = head
+        self.page_widgets[key] = w
+        if key == "video":
+            self._tabs_in_header(head, w.tabs)
+        if key == "images":                        # Phase 113: Convert | Enhance beside the name, like Video's
+            head.layout().insertWidget(3, w.mode_bar, 0, Qt.AlignBottom)
+            w.mode_top.hide()
+        yield
+        if self.current_page() != key:                 # (its style worked out now, not when it is first shown)
+            holder.ensurePolished()
+            lay.activate()
+            if key not in ("player", "video"):         # (drawn once out of sight; not a page with a video window)
+                yield
+                if not holder.isVisible():
+                    holder.resize(self.stack.size())
+                    holder.grab()
+
+    def finish_half_pages(self) -> None:
+        """What idle time began is made to the end (before the skin changes, or the app closes)."""
+        for key in list(self._half_pages):
+            self.page(key)
+
+    def _opening_note(self, key: str, on: bool) -> None:
+        """Phase 132: "Opening …" in the middle of a page whose parts are still being loaded."""
+        old = self._notes.pop(key, None)
+        if old is not None:
+            self.pages[key].layout().removeWidget(old)
+            old.hide()
+            old.deleteLater()
+        if on:
+            name = next((label for _g, items in NAV for k, label, *_ in items if k == key), key)
+            self._notes[key] = n = QLabel(f"Opening {name}…", objectName="hint", alignment=Qt.AlignCenter)
+            self.pages[key].layout().addWidget(n, 1)
+
+    def _parts_coming(self, key: str) -> bool:
+        """Its parts are just being loaded in the background (idle_work.WarmFiles) – the page opens when they are there,
+        and the window goes on answering (Phase 132)."""
+        warm = getattr(getattr(self, "idle", None), "warm", None)
+        lm = getattr(self, "layouts", None)
+        return (key not in self.page_widgets and warm is not None and warm.loading(key)
+                and not (lm is not None and lm.is_detached(key)))
+
+    def _open_when_loaded(self, key: str) -> None:
+        if self._parts_coming(key):
+            QTimer.singleShot(40, lambda: self._open_when_loaded(key) if not self._quitting else None)
+        elif self.current_page() == key and key not in self.page_widgets:
+            self.show_page(key)
 
     def _tabs_in_header(self, head: QWidget, tabs) -> None:
         """Phase 89: the page's tabs (Quick edit · Editor · Convert) beside its name – one row less above the
@@ -628,7 +760,9 @@ class MainWindow(QMainWindow):
             if fullscreen != bool(w is not None and w.isFullScreen()):
                 lm.player_fullscreen(fullscreen)
             return
-        self.side_nav.setVisible(not hide)
+        self._menu_away = hide
+        self.side_nav.setVisible(not hide and self.s.menu_hidden is not True)
+        self._show_menu()
         self.statusBar().setVisible(not hide)
         if "player" in self.headers:
             self.headers["player"].setVisible(not hide)
@@ -650,7 +784,9 @@ class MainWindow(QMainWindow):
         self.pages["library"].layout().setContentsMargins(*((0, 0, 0, 0) if on else PAGE_MARGINS))
         if own_window:
             return
-        self.side_nav.setVisible(not on)
+        self._menu_away = on
+        self.side_nav.setVisible(not on and self.s.menu_hidden is not True)
+        self._show_menu()
         self.statusBar().setVisible(not on)
         if on and not self.isFullScreen():
             self._reader_was_maximized = self.isMaximized()
@@ -664,18 +800,27 @@ class MainWindow(QMainWindow):
     def show_page(self, key: str):
         """Phase 95 (the owner's "Defective Selection": Images lit in the menu while PDF Tools showed): whatever
         happens – a pack not chosen, a page that couldn't be made – the menu ends up showing the page on screen."""
+        from . import motion                             # Phase 138: the page before fades out over the new one
+        was = self.current_page()
+        pic = motion.photo(self.stack, was) if was and was != key else None
+        stood = self.stack.mapTo(self, QPoint(0, 0))
         try:
             self._show_page(key)
+            if self.current_page() != was:
+                self.body_lay.activate()
+                motion.fade(self.stack, pic, stood - self.stack.mapTo(self, QPoint(0, 0)))
         except Exception:  # noqa: BLE001
             log.exception("page %s couldn't be shown", key)
             self.statusBar().showMessage("That page couldn't be opened – the problem was written to the log.", 8000)
         finally:
             self._sync_nav()
+            if self.edge.is_open:
+                self.edge.shut()
 
     def _sync_nav(self) -> None:
         """The menu marks the page on screen – and only it. 106.1: clicking an item that folds or opens the menu
         moves every item; the mouse button, let go a moment later, was then over another item, which Qt selected too
-        (Screen Recorder marked while Library was open). The marks are put right after every click and every fold."""
+        (another page marked while Library was open). The marks are put right after every click and every fold."""
         cur = self.current_page()
         it = self.nav_items.get(cur)
         if it is None:
@@ -686,8 +831,10 @@ class MainWindow(QMainWindow):
             self.nav.setCurrentItem(it)
             it.setSelected(True)
             self.nav.blockSignals(False)
+        self.nav_mark.follow()
 
     def _show_page(self, key: str):
+        crash.step(f"page {key}")                        # Phase 132: for the crash report
         if not packs.page_shown(self.s, key):            # Phase 74: a page of a pack that isn't chosen
             owners = packs.pack_of_page(key)
             if not owners or not self.need_pack(owners[0]):
@@ -701,8 +848,14 @@ class MainWindow(QMainWindow):
             pl._apply_view()
         lp = self.page_widgets.get("library")
         if key != "library" and lp is not None and getattr(lp.reader, "_focus", False):
-            lp.reader.set_focus(False)                   # Phase 110: another page asked for (Ctrl+5 …) – focus mode ends
-        self.page(key)
+            lp.reader.set_focus(False)                   # Phase 110: another page asked for (Ctrl+6 …) – focus mode ends
+        if self._parts_coming(key):
+            if key not in self._notes:
+                self._opening_note(key, True)
+                self.idle.warm.want(key)
+                QTimer.singleShot(40, lambda: self._open_when_loaded(key))
+        else:
+            self.page(key)
         self.update_nav_fold(key)          # Phase 99: the menu folds / opens BEFORE the page shows – no jump after
         lm = getattr(self, "layouts", None)
         if lm is not None and lm.is_detached(key):
@@ -748,7 +901,7 @@ class MainWindow(QMainWindow):
         it.setData(Qt.UserRole + 1, f"Link Grabber   {n}" if n else "Link Grabber")
         if not self._nav_compact:
             it.setText(it.data(Qt.UserRole + 1))
-        it.setToolTip(it.data(Qt.UserRole + 1) if self._nav_compact else "")
+        it.setToolTip(self._nav_tip(it))
 
     # ---- Phase 89: the side menu folded to its icons (the Editor)
     def editor_open(self) -> bool:
@@ -770,15 +923,132 @@ class MainWindow(QMainWindow):
         return "pdf" if key == "pdf" else ""
 
     def _fold_setting(self, place: str) -> str:
-        return {"editor": "editor_fold_nav", "pdf": "pdf_fold_nav", "reader": "reader_fold_nav"}.get(place, "")
+        return {"editor": "editor_fold_nav", "pdf": "pdf_fold_nav", "reader": "reader_fold_nav",
+                "small": "small_fold_nav"}.get(place, "")
+
+    # ---- Phase 138: the menu hidden, slid in from the edge, folded by itself in a small window
+    SMALL_WINDOW = 1250                                  # (the Library with the open menu needs 1231)
+
+    def _fold_reason(self, key: str | None = None) -> str:
+        """Why the menu may fold now: a wide workspace (`fold_place`), or a window too small for both."""
+        if self.s.menu_hidden:
+            return ""                                     # (slid in over the page it has its full width)
+        return self.fold_place(key) or ("small" if self._is_small() else "")
+
+    @staticmethod
+    def first_size(room) -> tuple[int, int]:
+        """The window's first size: 1320 × 820, less on a small screen (it opened wider than a 1366 screen at
+        125 %). Under 1000 px it isn't a real screen (the tests')."""
+        if room is None or room.width() < 1000:
+            return 1320, 820
+        return min(1320, room.width() - 20), min(820, room.height() - 50)
+
+    def _is_small(self) -> bool:
+        scr = self.screen()
+        room = scr.availableGeometry().width() if scr is not None else 0
+        return self.width() < self.SMALL_WINDOW or 1000 <= room < self.SMALL_WINDOW
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if getattr(self, "edge", None) is not None and getattr(self, "layouts", None) is not None:
+            small = self._is_small()
+            if small != getattr(self, "_small", False):
+                self._small = small
+                self.update_nav_fold()
+            self._fit_menu()
+
+    def _fit_menu(self) -> None:
+        """Closer rows in a low window (1366 × 768 at 125 % is 614 high), so no icon hides behind a scroll bar."""
+        low = self.height() < 700
+        if low == getattr(self, "_menu_low", False):
+            return
+        self._menu_low = low
+        for it in self.nav_items.values():
+            it.setSizeHint(QSize(1, 31) if low else QSize())
+        self.nav.doItemsLayout()
+        self.nav_mark.follow(False)
+
+    def set_menu_hidden(self, on: bool) -> None:
+        """The menu away altogether (Ctrl+\\, the button at its foot): the page gets its room, the left edge slides
+        it in when it is wanted. Remembered."""
+        from . import motion
+        body = self.centralWidget()
+        seen = self.side_nav.isVisible() and not self.edge.is_open
+        w = self.side_nav.width()
+        old = motion.photo(body, "", QRect(0, 0, w, body.height())) if on and seen else None
+        self.edge.shut(at_once=True)
+        self.s.menu_hidden = bool(on)
+        self.update_nav_fold()
+        if on and self.isVisible() and not self._menu_away:
+            key = self._key_of("app.menu")
+            self.statusBar().showMessage("Menu hidden. Point at the left edge to see it"
+                                         + (f", {key} brings it back." if key else "."), 8000)
+        elif not on:
+            self.statusBar().clearMessage()
+        self._show_menu()
+        if old is not None:
+            motion.Picture(body, old, QRect(0, 0, w, body.height()), "wipe", motion.MENU_MS, w, 0)
+        try:
+            config.save(self.s)
+        except Exception:  # noqa: BLE001 – it is remembered for this run anyway
+            log.debug("the hidden menu wasn't saved", exc_info=True)
+
+    def _show_menu(self) -> None:
+        """The menu and the strip at the edge as they should be now (hidden, or a full-screen view)."""
+        self.edge.shut(at_once=True)
+        hidden = bool(self.s.menu_hidden)
+        if not hidden:
+            self.menu_in_layout(True)
+        self.side_nav.setVisible(not hidden and not self._menu_away)
+        self.edge.setGeometry(0, 0, self.edge.WIDTH, self.centralWidget().height() if self.centralWidget() else 400)
+        self.edge.setVisible(hidden and not self._menu_away)
+        self.edge.raise_()
+        self.centralWidget().layout().activate()
+
+    def menu_in_layout(self, on: bool) -> None:
+        """Beside the page (in the window's layout), or free to lie over it."""
+        there = self.body_lay.indexOf(self.side_nav) >= 0
+        if on and not there:
+            self.body_lay.insertWidget(0, self.side_nav)
+        elif there and not on:
+            self.body_lay.removeWidget(self.side_nav)
+
+    def _key_of(self, action: str) -> str:
+        from .. import app_keys as ak
+        return (ak.keys(self.s, action) or [""])[0]
+
+    def _nav_tip(self, it) -> str:
+        """A folded item's name on hover (`NavKeys` adds the shortcut); an open menu shows both already."""
+        return (it.data(Qt.UserRole + 1) or "") if self._nav_compact else ""
+
+    def _show_keys(self) -> None:
+        """The menu's shortcuts, as they are set now."""
+        from .side_menu import KEY_ROLE
+        action = self._page_actions()
+        for k, it in self.nav_items.items():
+            it.setData(KEY_ROLE, self._key_of(action[k]) if k in action else "")
+            it.setToolTip(self._nav_tip(it))
+        key = self._key_of("app.menu")
+        self.hide_b.setToolTip(f"Hide the menu ({key})" if key else "Hide the menu")
+        self.edge.set_tip(key)
+
+    def _numbered_pages(self) -> list[str]:
+        """The pages in the menu's order: the nth has Ctrl+n (Phase 141: Find Files too)."""
+        return self._keys()[:9]
+
+    def _page_actions(self) -> dict[str, str]:
+        """page -> its action's id (app_keys.PAGES: each page keeps its own, so a key someone changed stays with its page)."""
+        from .. import app_keys as ak
+        return {page: action for page, action, _label in ak.PAGES}
 
     def update_nav_fold(self, key: str | None = None) -> None:
-        place = self.fold_place(key)
+        place = self._fold_reason(key)
         self.fold_b.setVisible(bool(place))
+        self.hide_b.setVisible(not place)                    # (Phase 138: room for one button beside the name)
         self.set_nav_compact(bool(place) and bool(getattr(self.s, self._fold_setting(place), True)))
 
     def _fold_clicked(self) -> None:
-        name = self._fold_setting(self.fold_place())
+        name = self._fold_setting(self._fold_reason())
         if not name:
             return
         setattr(self.s, name, not self._nav_compact)
@@ -792,6 +1062,12 @@ class MainWindow(QMainWindow):
     def set_nav_compact(self, on: bool) -> None:
         if on == self._nav_compact:
             return
+        from . import motion                             # Phase 138: the menu is there at once, a picture slides
+        body, edge, pic = self.centralWidget(), self.side_nav.width(), None
+        if body is not None and self.side_nav.isVisible() and not self.edge.is_open:
+            # (folding: the old menu goes; opening: the strip of page that was there goes)
+            area = QRect(0, 0, 210, body.height()) if on else QRect(64, 0, 146, body.height())
+            pic = motion.photo(body, "", area)
         self._nav_compact = on
         w = 64 if on else 210
         self.side_nav.setFixedWidth(w)
@@ -813,15 +1089,18 @@ class MainWindow(QMainWindow):
             full = it.data(Qt.UserRole + 1) or ""
             if it.data(Qt.UserRole):
                 it.setText("" if on else full)
-                it.setToolTip(full if on else "")
+                it.setToolTip(self._nav_tip(it))
             else:                                           # a group heading: a thin gap while folded
                 it.setText("" if on else full)
                 it.setSizeHint(QSize(1, 8) if on else QSize())
-        # 106.1 (the owner: "Screen Recorder stays highlighted while Library is open"): folding moves every item, so
+        # 106.1 (the owner: another page "stays highlighted while Library is open"): folding moves every item, so
         # the pointer – still where you clicked – was suddenly over another item, which took the hover colour. The
         # hover is forgotten until the mouse really moves again.
         QTimer.singleShot(0, self._forget_nav_hover)
         QTimer.singleShot(0, self._sync_nav)
+        QTimer.singleShot(0, lambda: isValid(self.nav_mark) and self.nav_mark.follow(False))
+        if pic is not None:
+            motion.Picture(body, pic, area, "wipe", motion.MENU_MS, edge, w, "left" if on else "right")
 
     def _forget_nav_hover(self) -> None:
         vp = self.nav.viewport()
@@ -841,7 +1120,7 @@ class MainWindow(QMainWindow):
         l.setContentsMargins(0, 0, 0, 0)
 
         def btn(text, icon, fn, tip, primary=False):
-            b = QPushButton(theme.icon(icon, "#ffffff" if primary else theme.TEXT), text,
+            b = QPushButton(theme.icon(icon, "ON_ACCENT" if primary else theme.TEXT), text,
                             objectName="primary" if primary else "")
             b.setToolTip(tip)
             b.clicked.connect(fn)
@@ -849,9 +1128,9 @@ class MainWindow(QMainWindow):
             return b
 
         btn("Add links", "plus", lambda: self.open_add_dialog(), "Add one or more links (Ctrl+N)", True)
-        self.a_resume = btn("Resume", "play", lambda: [self.m.start(i.id) for i in self.downloads.selected()],
+        self.a_resume = btn("Resume", "play", lambda: self.downloads.start_items(self.downloads.selected()),
                             "Resume")
-        self.a_pause = btn("Pause", "pause", lambda: [self.m.pause(i.id) for i in self.downloads.selected()],
+        self.a_pause = btn("Pause", "pause", lambda: self.downloads.pause_items(self.downloads.selected()),
                            "Pause the selected downloads")
         self.a_remove = btn("Remove", "delete-outline", self._remove_selected, "Remove the selected downloads (Del)")
         more = QToolButton(icon=theme.icon("dots-horizontal"))
@@ -898,6 +1177,9 @@ class MainWindow(QMainWindow):
             sb.addPermanentWidget(w)
         sb.addPermanentWidget(self.limit_label)
         sb.addPermanentWidget(self.limit_combo)
+        gap = QWidget()                                     # (Phase 138: "remote on" touched the window's edge)
+        gap.setFixedWidth(8)
+        sb.addPermanentWidget(gap)
 
     def _build_tray(self):
         self.tray = QSystemTrayIcon(theme.app_icon(), self)
@@ -930,11 +1212,21 @@ class MainWindow(QMainWindow):
     def show_downloads(self):
         self.show_page("downloads")
 
+    def links_added(self, n: int) -> None:
+        """30 Dec 2026: links were added – the Downloads page opens, or you stay and a bar says so (Add download's tick, Settings)."""
+        if getattr(self.s, "downloads_after_add", False):
+            self.show_downloads()
+        elif self.current_page() != "downloads" and n:
+            said = "The download is added" if n == 1 else f"{n} downloads are added"
+            if not self.next_bar.told(said, "Show", "download", self.show_downloads):
+                self.statusBar().showMessage(said + ".", 8000)
+
     def open_add_dialog(self, text: str | None = None, extra: dict | None = None):
         if text is None:
             clip = QGuiApplication.clipboard().text()
             text = "\n".join(extract_urls(clip)) if clip else ""
         if self._add_dialog and self._add_dialog.isVisible():
+            self._add_dialog.note_request(extra)           # (Phase 134: before the text – it decides the kind)
             cur = self._add_dialog.urls.toPlainText().strip()
             if text and text not in cur:
                 self._add_dialog.urls.setPlainText((cur + "\n" + text).strip())
@@ -949,7 +1241,7 @@ class MainWindow(QMainWindow):
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
-        dlg.accepted.connect(self.show_downloads)
+        dlg.accepted.connect(lambda: self.links_added(dlg.added))
 
     @Slot(object)
     def open_grabber_with(self, req):
@@ -1053,6 +1345,10 @@ class MainWindow(QMainWindow):
             self.show_page("images")
             if self.current_page() == "images":
                 ip = self.page("images")
+                if arg == "enhance":                        # Phase 113
+                    ip.show_enhance()
+                    return "Open or drop a photo, then Enhance"
+                ip.show_mode("convert")
                 names = [ip.tabs.tabText(i).replace("&&", "&") for i in range(ip.tabs.count())]
                 if arg in names:
                     ip.tabs.setCurrentIndex(names.index(arg))
@@ -1061,7 +1357,7 @@ class MainWindow(QMainWindow):
             self.show_page("player")
             if self.current_page() == "player":
                 pl = self.page("player")
-                names = [pl.side.tabText(i) for i in range(pl.side.count())]
+                names = pl._side_names        # (Phase 139: in a narrow panel only the open tab shows its name)
                 if arg in names:
                     pl.side.setCurrentIndex(names.index(arg))
                     pl.side.show()
@@ -1129,6 +1425,8 @@ class MainWindow(QMainWindow):
         if where in ("tags", "ebook"):                      # Phase 44: the two format tools (dialogs)
             self.open_files_batch([path], where)
             return
+        if where == "edit":                                   # Phase 140: "Edit video…" is the simple way in, not the
+            where = "quick"                                   #  Convert & batch form (seen on the owner's screen, 27 Dec)
         if where.startswith("quick") or where == "editor":   # Phase 93: Quick edit (with a purpose) / the Editor
             self.show_page("video")
             vp = self.page("video")
@@ -1150,21 +1448,13 @@ class MainWindow(QMainWindow):
         elif where.startswith("pdf"):
             self.show_page("pdf")
             self.page("pdf").open_path(path, where.partition(":")[2] or "edit")
+        elif where == "images:enhance":                     # Phase 113: straight into the photo enhancer
+            self.show_page("images")
+            if self.current_page() == "images":
+                self.page("images").show_enhance(path)
         elif where == "images":
             self.show_page("images")
             self.page("images").add_files([path], select=True)
-        elif where == "edit":
-            self.show_page("video")
-            self.page("video").show_convert()
-            ct = self.converter_tab
-            others = [f for f in ct.files.files() if f != path]
-            if others and QMessageBox.question(
-                    self, "Edit video", f"The list already has {len(others)} other file(s). Edit only "
-                                        f"{os.path.basename(path)}? (Yes = the others leave the list)") == QMessageBox.Yes:
-                ct.files.clear()
-            ct.add_files([path])
-            ct.select_file(path)
-            ct.op.setCurrentIndex(ct.op.findData("edit"))
         else:
             self.open_converter_with([path])
 
@@ -1175,17 +1465,33 @@ class MainWindow(QMainWindow):
             self.bring_to_front()
             return
         extra = {k: req.get(k, "") for k in ("referer", "cookies", "cookie_url", "filename", "user_agent")}
-        if req.get("ask", True):
-            self.open_add_dialog("\n".join(urls), extra)
+        if req.get("ask", True):                           # (Phase 134: and what the page's player loaded)
+            self.open_add_dialog("\n".join(urls), {**extra, "urls": urls, "kind": req.get("kind"),
+                                                    "streams": req.get("streams") or []})
         else:
             queue = req.get("queue") if self.m.queue_conf(req.get("queue") or "") else ""
             start = req.get("start", not queue)            # (in a named queue: the queue decides when)
             for u in urls:
                 self.m.add(u, kind=req.get("kind") or None, referer=extra["referer"], cookies=extra["cookies"],
-                           cookie_url=extra["cookie_url"] or urls[0],
+                           cookie_url=extra["cookie_url"] or urls[0], streams=list(req.get("streams") or []),
                            user_agent=extra["user_agent"], filename=extra["filename"] or None,
                            save_dir=req.get("folder") or None, queue=queue, start_now=bool(start))
             self.tray_message("Download added", extra["filename"] or urls[0], target="downloads")
+
+    @Slot(object)
+    def handle_take_request(self, req: dict):
+        """Phase 142 – "Take exactly this": the one thing pointed at in the browser downloads at once. Asked for in Rangvo:
+        Rangvo comes back to the front on that page. Asked for in the browser (or Shift: more to come): he stays there."""
+        finder = self.page_widgets.get("search") if req.get("token") else None
+        mine = finder is not None and finder.take(req, self.grabber)
+        if not mine:
+            self.grabber.take(req)
+        if req.get("from_app") and not req.get("more"):
+            self.bring_to_front()
+            self.show_page("search" if mine else "grabber")
+        else:
+            self.tray_message("Downloading", req.get("name") or "What you pointed at",
+                              target="search" if mine else "grabber")
 
     def _remove_selected(self):
         items = self.downloads.selected()
@@ -1222,13 +1528,15 @@ class MainWindow(QMainWindow):
         made = []
         made += ak.bind(self, self.s, "app.add", lambda: self.open_add_dialog(), Qt.WindowShortcut)
         made += ak.bind(self, self.s, "app.settings", lambda: self.open_settings(), Qt.WindowShortcut)
-        made += ak.bind(self, self.s, "app.find_files", lambda: self.show_page("search"), Qt.WindowShortcut)
         made += ak.bind(self, self.s, "app.global_search", self.find_anything, Qt.WindowShortcut)
         if getattr(self, "side_find", None) is not None:          # (the box shows the key as set)
             self.side_find.set_keys((ak.keys(self.s, "app.global_search") or [""])[0])
         made += ak.bind(self, self.s, "app.screen_text", self.open_screen_text, Qt.WindowShortcut)   # (Phase 75)
-        for n, key in enumerate([k for k in self._keys() if k != "search"][:8], start=1):
-            made += ak.bind(self, self.s, f"app.page{n}", lambda k=key: self.show_page(k), Qt.WindowShortcut)
+        made += ak.bind(self, self.s, "app.menu", lambda: self.set_menu_hidden(not self.s.menu_hidden),
+                        Qt.WindowShortcut)                                                            # (Phase 138)
+        self._show_keys()
+        for key, action in self._page_actions().items():
+            made += ak.bind(self, self.s, action, lambda k=key: self.show_page(k), Qt.WindowShortcut)
         self._app_shortcuts = made
 
     def open_settings(self, section: str = "", anchor: str = ""):
@@ -1286,6 +1594,7 @@ class MainWindow(QMainWindow):
         import time as _t
         app = QApplication.instance()
         t0 = _t.perf_counter()
+        self.finish_half_pages()
         self.statusBar().showMessage(f"Changing the skin to {skin}…")
         app.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -1427,7 +1736,7 @@ class MainWindow(QMainWindow):
                    f"{'' if self.s.use_gpu or not available_gpu_encoders() else ' (switched off in Settings)'}")
         text = (f"<h3>{APP_NAME} {RELEASE}</h3>"
                 f"<small>build {__version__}</small><br><br>"
-                "Downloads · link grabber · torrents · video editor · video &amp; image tools · screen recorder · "
+                "Downloads · link grabber · torrents · video editor · video &amp; image tools · "
                 "player · PDF tools · library &amp; reader<br>"
                 "<b>Works offline – your files never leave this PC.</b><br><br>"        # (Phase 93)
                 f"{COPYRIGHT} · <a href='{HOME_PAGE}'>github.com/rangvo/rangvo</a><br><br>"   # (7 Dec 2026)
@@ -1495,6 +1804,14 @@ class MainWindow(QMainWindow):
         run_in_thread(lambda: self.m.relocate_missing(roots), done,
                       lambda e: self.statusBar().showMessage(f"Couldn't look for moved files: {e}", 10000))
 
+    def _file_renamed(self, old: str, new: str) -> None:
+        """Phase 139: a download renamed in the list – a book keeps its place on the shelf."""
+        lib = self.library()
+        b = lib.by_path(old)
+        if b is not None:
+            b.path = os.path.abspath(new)
+            lib.update(b)
+
     def find_moved_files(self):
         """Downloads → More → Find moved files…: the folder they are in now."""
         from PySide6.QtWidgets import QFileDialog
@@ -1555,7 +1872,6 @@ class MainWindow(QMainWindow):
     def last_run_notice(self, report):
         """Phase 77: the last run crashed (a message, with the report's folder) or only didn't close normally (a
         line in the status bar – a shut-down PC is no news). The report stays on this PC."""
-        from .. import crash
         if not crash.was_crash(report):
             self.statusBar().showMessage(f"{APP_NAME} didn't close normally last time – a note was kept "
                                          "(Settings → Updates & health → Crash reports)", 15000)
@@ -1579,15 +1895,43 @@ class MainWindow(QMainWindow):
         return box
 
     # ================================================================ events
+    def _next_check_page(self):
+        """Phase 134: opens the page of the next download that needs you, one at a time."""
+        nxt = self.m.next_check()
+        if nxt and nxt[1]:
+            self._open_check_page(nxt[1])
+
+    def _open_check_page(self, url: str):
+        self.downloads._open_page(url)
+
+    def _rebuild_downloads(self) -> None:
+        """Phase 140: the first change shows at once, all others of the same moment together (500 links from the Link Grabber
+        made the whole list, and counted every site, 500 times: over 20 seconds)."""
+        if self._list_again is not None:
+            self._list_again = True
+            return
+        self._list_again = False
+        self.downloads.rebuild()
+
+        def rest():
+            again, self._list_again = self._list_again, None
+            if again and isValid(self):
+                self.downloads.rebuild()
+        QTimer.singleShot(0, rest)
+
     @Slot(str, object)
     def _on_download_event(self, ev, item):
+        if ev in ("needs_person", "started", "removed", "changed", "busy"):
+            self._next_check_page()
         if ev in ("added", "removed", "reordered"):
-            self.downloads.rebuild()
-        elif ev in ("completed", "failed", "paused", "started", "changed") and self.downloads.model.filter_key != "all":
+            self._rebuild_downloads()
+        elif ev in ("completed", "failed", "paused", "started", "changed", "needs_person") and self.downloads.model.filter_key != "all":
             self.downloads.rebuild()
         if ev == "completed" and item is not None:
             self._auto_library(item)
-            if not item.error and item.path and getattr(self.s, "next_steps", True):
+            lp = getattr(self, "page_widgets", {}).get("library")   # (asked for on a book's own page: it says "Read now" there)
+            there = lp is not None and lp.world_details.free.busy_with(item.id)
+            if not item.error and item.path and getattr(self.s, "next_steps", True) and not there:
                 self.next_bar.offer(item.path)                  # (Phase 93: what people usually do next)
             if item.error:
                 self.tray_message("Completed with a warning", f"{item.filename}\n{item.error}",
@@ -1600,8 +1944,17 @@ class MainWindow(QMainWindow):
             self.tray_message(f"Download failed – {h.title}" if h else "Download failed",
                               f"{item.filename or item.url}\n{h.text if h else item.error}"[:300],
                               QSystemTrayIcon.Warning, "downloads")
+        elif ev == "needs_person" and item is not None:         # (Phase 134: a check or a countdown – not a failure)
+            from ..utils import host_of
+            self.tray_message(f"Your turn – {host_of(item.page_url or item.url)}",
+                              "The website wants to see a person. Pass the check on its page and start the download there "
+                              "– Rangvo does the rest.", target="downloads")
+        elif ev == "already_here" and item is not None:         # (Phase 134: the same video by another link)
+            self.tray_message("You already have this video", item.filename or item.url, target="downloads")
         elif ev == "queue_done" and self.s.notify_on_complete:
-            self.tray_message("All downloads finished", "The queue is empty.", target="downloads")
+            said = self.m.run_summary()                          # (Phase 134: what really happened)
+            if said:
+                self.tray_message(*said, target="downloads")
         elif ev == "power_action":
             self._power_countdown()
         elif ev == "request_exit":
@@ -1647,6 +2000,11 @@ class MainWindow(QMainWindow):
                     self.page_widgets["library"].refresh_shelves()
             except Exception:  # noqa: BLE001
                 log.exception("library add failed")
+
+    def offer_next(self, path: str, how: str = "saved", skip=()) -> None:
+        """30 Dec 2026: a part of Rangvo made this file – the bar under the page offers what people usually do next with it."""
+        if path and getattr(self.s, "next_steps", True):
+            self.next_bar.offer(path, how, skip)
 
     @Slot(str, object)
     def _on_convert_event(self, ev, job):
@@ -1780,9 +2138,49 @@ class MainWindow(QMainWindow):
         md = e.mimeData()
         if md.hasUrls() or md.hasText():
             e.acceptProposedAction()
+            page = self._page_for_drop()
+            if hasattr(page, "drag_over") and drops.files_in(md):
+                page.drag_over(drops.files_in(md))
+
+    def dragLeaveEvent(self, _e):
+        page = self._page_for_drop()
+        if hasattr(page, "drop_frame"):
+            page.drop_frame.left()
+
+    def _page_for_drop(self):
+        """The open page, when it takes files itself (30 Dec 2026: the page you are on says what a file is for – the file's
+        type decides only where no job is open)."""
+        page = self.page_widgets.get(self.current_page())
+        return page if hasattr(page, "take_drop") else None
+
+    def _not_for_this_page(self, files: list, place: str) -> None:
+        """Dropped on a page that can't use them: nothing opens by itself, the bar offers the way."""
+        text, button = drops.other_words(files, place)
+
+        def there():
+            if place == "quick" and button == "Open in the Editor":
+                self.page("video").to_editor(files)
+            else:
+                self.open_file_in_app(files[0])
+        if not button or not self.next_bar.told(text, button, "open-in-new", there):
+            self.statusBar().showMessage(text, 8000)
 
     def dropEvent(self, e):
         md = e.mimeData()
+        page = self._page_for_drop()
+        if page is not None and drops.files_in(md):         # (dropped beside the page: on the menu, the bar)
+            page.take_drop(drops.files_in(md))
+            return
+        if self.current_page() == "grabber" and drops.files_in(md) and \
+                all(drops.ext_of(f) in (".txt", ".csv", ".html", ".htm") for f in drops.files_in(md)):
+            for f in drops.files_in(md):                    # (a list of links: the links in it)
+                self.grabber.import_list(f)
+            return
+        if self.current_page() == "library" and drops.files_in(md) and \
+                all(drops.ext_of(f) in BOOK_EXTS for f in drops.files_in(md)):
+            books = drops.files_in(md)                      # (dropped on the shelf: it is a book, nobody is asked)
+            self.open_file_in_app(books[0], "library") if len(books) == 1 else self.page("library").add_paths(books)
+            return
         local = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
         if local:
             torrents = [p for p in local if p.lower().endswith(".torrent")]
@@ -1850,6 +2248,7 @@ class MainWindow(QMainWindow):
             return True
         if getattr(self, "idle", None) is not None:      # (Phase 92: no pages made while closing)
             self.idle.stop()
+        self.finish_half_pages()                         # (Phase 140: whole, so each can close what it opened)
         lib = self.page_widgets.get("library")
         if lib is not None and not lib.close_reader():
             return False
@@ -1859,9 +2258,8 @@ class MainWindow(QMainWindow):
         vid = self.page_widgets.get("video")
         if vid is not None and hasattr(vid, "shutdown") and not vid.shutdown():
             return False
-        rec = self.page_widgets.get("recorder")
-        if rec is not None and rec.rec:
-            rec.stop()
+        if _TAB:
+            _TAB.close(self)
         pl = self.page_widgets.get("player")
         if pl is not None:
             pl.shutdown()

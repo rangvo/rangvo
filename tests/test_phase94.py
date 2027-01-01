@@ -322,7 +322,7 @@ def test_undo_and_redo_a_highlight_with_the_keyboard(app, settings, tmp_path, mo
     rv.open_path(str(tmp_path / "r.pdf"))
     pump(app, 0.3)
     rv.set_mode("highlight")
-    rv._drawn(fitz.Rect(70, 85, 300, 105))
+    rv._words_drawn(rv._words_of(fitz.Point(72, 95), fitz.Point(300, 95)))       # (30 Dec 2026: along the words)
     rv.set_mode("rect")
     rv._drawn(fitz.Rect(100, 300, 200, 400))
     assert len(pr.comments(rv.doc)) == 2

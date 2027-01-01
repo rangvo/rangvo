@@ -67,13 +67,18 @@ def test_first_start_and_the_installers_choice(tmp_path, monkeypatch):
     (tmp_path / "packs.ini").write_text("[packs]\n" + "".join(f"{p} = 1\n" for p in packs.ALL), encoding="utf-8")
     assert packs.first_start(s, settings_existed=True) is False and s.packs == []   # a re-run installer: everything
     iss = (ROOT / "installer" / "UniversalDownloaderPro.iss").read_text(encoding="utf-8")
-    for p in packs.ALL:                                     # the installer writes a key for every pack
+    from udp import extra_tab
+    own = extra_tab.tab().PACK["id"] if extra_tab.tab() else ""           # (31 Dec 2026: a page only the owner's copy has – not in the installer)
+    for p in [p for p in packs.ALL if p != own]:            # the installer writes a key for every pack
         assert f'Key: "{p}"' in iss and (p == "core" or f"Components: {p}" in iss), p
     for t in ("everything", "readerpdf", "media", "creator", "custom"):
         assert f'Name: "{t}"' in iss
 
 
 # ------------------------------------------------------------------ the engine store
+FFMPEG = engines._exe("ffmpeg")                    # (Phase 132: "ffmpeg.exe" on Windows – the test knew only Linux' name)
+
+
 def _zip(files: dict) -> bytes:
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
@@ -96,7 +101,8 @@ def store(tmp_path, monkeypatch):
         f = tmp_path / f"ff{v}.zip"
         f.write_bytes(data)
         builds.append(engines.Build(v, f.as_uri(), hashlib.sha256(data).hexdigest(), "zip",
-                                    (("ffmpeg", "ffmpeg"), ("ffprobe", "ffprobe"), ("LICENSE", "FFmpeg-LICENSE.txt")),
+                                    (("ffmpeg", engines._exe("ffmpeg")), ("ffprobe", engines._exe("ffprobe")),
+                                     ("LICENSE", "FFmpeg-LICENSE.txt")),
                                     platform="any"))
     monkeypatch.setitem(engines.BUILDS, "ffmpeg", builds[:1])
     yield root, builds
@@ -112,18 +118,21 @@ def test_install_update_and_roll_back(store, monkeypatch):
     assert "1.0 installed" in msg and seen and seen[-1] == 1.0
     assert engines.current_version("ffmpeg") == "1.0"
     engines.refresh()
-    assert tools.ffmpeg_exe() == str(root / "engines" / "ffmpeg" / "1.0" / "ffmpeg")   # the store comes first
+    assert tools.ffmpeg_exe() == str(root / "engines" / "ffmpeg" / "1.0" / FFMPEG)   # the store comes first
     assert (root / "engines" / "ffmpeg" / "1.0" / "FFmpeg-LICENSE.txt").exists()       # (the GPL wants it along)
     monkeypatch.setitem(engines.BUILDS, "ffmpeg", builds)                             # a newer tested build arrives
     st = engines.status("ffmpeg")
     assert st.can_update and st.newest == "2.0" and not st.can_roll_back
     assert engines.offline_updates() == ["ffmpeg"]
+    with monkeypatch.context() as m:                                                  # (31 Dec 2026: an older one is never called "newer")
+        m.setattr(engines, "_shown", lambda _e, _v: "9.0.2")
+        assert not engines.status("ffmpeg").can_update and engines.offline_updates() == []
     engines.install("ffmpeg")
     st = engines.status("ffmpeg")
     assert st.version == "2.0" and st.can_roll_back and st.previous == "1.0" and not st.can_update
     assert engines.roll_back("ffmpeg").startswith("FFmpeg: back to 1.0")
     engines.refresh()
-    assert engines.current_version("ffmpeg") == "1.0" and tools.ffmpeg_exe().endswith(os.path.join("1.0", "ffmpeg"))
+    assert engines.current_version("ffmpeg") == "1.0" and tools.ffmpeg_exe().endswith(os.path.join("1.0", FFMPEG))
     assert engines.state("ffmpeg")["previous"] == "2.0"                               # (and forward again)
     assert engines.install("ffmpeg", "1.0").endswith("already in use.")
 
@@ -143,10 +152,10 @@ def test_only_the_tested_build_is_installed(store, monkeypatch):
 def test_the_copy_setup_put_in_bin_counts_and_old_versions_are_pruned(store, monkeypatch):
     root, builds = store
     (root / "bin").mkdir()
-    (root / "bin" / "ffmpeg").write_text("#!/bin/sh\necho ffmpeg version 0.5-old\n")
-    os.chmod(root / "bin" / "ffmpeg", 0o755)
+    (root / "bin" / FFMPEG).write_text("#!/bin/sh\necho ffmpeg version 0.5-old\n")
+    os.chmod(root / "bin" / FFMPEG, 0o755)
     assert engines.current_version("ffmpeg") == "bin" and engines.versions("ffmpeg") == ["bin"]
-    assert engines.engine_file("ffmpeg", "ffmpeg") == root / "bin" / "ffmpeg"
+    assert engines.engine_file("ffmpeg", FFMPEG) == root / "bin" / FFMPEG
     engines.install("ffmpeg")
     assert engines.state("ffmpeg") ["previous"] == "bin"
     engines.roll_back("ffmpeg")
@@ -158,7 +167,7 @@ def test_the_copy_setup_put_in_bin_counts_and_old_versions_are_pruned(store, mon
     assert kept == ["1.0", "2.0"]
     freed, problems = engines.remove("ffmpeg")
     assert freed > 0 and not problems and engines.current_version("ffmpeg") == "" and \
-        not (root / "bin" / "ffmpeg").exists()
+        not (root / "bin" / FFMPEG).exists()
 
 
 def test_engine_installs_run_in_the_helper_process():
@@ -257,23 +266,22 @@ def test_pages_of_packs_not_chosen_leave_the_sidebar(app, tmp_path, monkeypatch)
     win.show()
     pump(app, 0.3)
     hidden = {k for k, it in win.nav_items.items() if it.isHidden()}
-    assert hidden == {"downloads", "grabber", "search", "video", "images", "recorder", "player"}
+    assert hidden == set(win._keys()) - {"pdf", "library"}
     heads = {win.nav.item(i).data(Qt.UserRole + 1): win.nav.item(i).isHidden() for i in range(win.nav.count())   # (Phase 99: folded in PDF Tools the heading shows no text)
              if not win.nav.item(i).data(Qt.UserRole)}
-    assert heads["DOWNLOAD"] and heads["RECORD"] and not heads["WATCH & READ"] and not heads["CONVERT & EDIT"]
+    assert heads["DOWNLOAD"] and heads.get("RECORD", True) and not heads["WATCH & READ"] and not heads["CONVERT & EDIT"]
     assert win.current_page() == "pdf"                               # (the first page shown)
+    # 30 Dec 2026, the owner: "a tool that is switched off hides its page, not its function … the side menu never changes unless
+    # he changes it himself" – before, a question added the pack to the menu for good
     asked = []
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.No)
-    win.show_page("player")
-    assert asked and "Player pack" in asked[-1] and win.current_page() == "pdf"        # declined: nothing changes
     song = tmp_path / "a.mp3"
     song.write_bytes(b"ID3")
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.Yes)
     shown = []
     monkeypatch.setattr(win, "page", lambda k, _p=win.page: shown.append(k) or _p(k) if k != "player" else
                         type("P", (), {"add": lambda self, x: shown.append(x)})())
-    win.open_file_in_app(str(song))                                  # a song needs the Player: added on Yes
-    assert "player" in packs.chosen(s) and not win.nav_items["player"].isHidden()
+    win.open_file_in_app(str(song))                                  # a song plays, the Player stays out of the menu
+    assert not asked and "player" not in packs.chosen(s) and win.nav_items["player"].isHidden()
     assert [str(song)] in shown
     s.packs = []                                                     # everything again
     win.apply_packs()

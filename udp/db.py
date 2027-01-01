@@ -1,6 +1,7 @@
 """SQLite persistence for downloads and converter jobs (survives restarts)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
@@ -52,6 +53,20 @@ class Database:
             self._conn.execute(
                 "INSERT INTO downloads(id, data) VALUES(?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET data=excluded.data", (item_id, data))
+
+    @contextlib.contextmanager
+    def together(self):
+        """Phase 140: many saves written to the disk as one (hundreds of links added at once held the window for 1.3 s on a
+        USB disk: each was a write of its own)."""
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            self._conn.execute("BEGIN")
+            try:
+                yield
+            finally:
+                self._conn.execute("COMMIT")
 
     def save_many(self, items: list[DownloadItem]) -> None:
         rows = [(i.id, json.dumps(_seal(i.to_dict()))) for i in items]

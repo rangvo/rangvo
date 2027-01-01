@@ -57,7 +57,7 @@ def manifests(ver: str, digest: str, url: str) -> dict[str, str]:
         + "PackageLocale: en-US\nPublisher: Tanmoy\nPackageName: Rangvo\nLicense: AGPL-3.0-or-later\n"
         "ShortDescription: Downloads, media, reader and PDF tools in one free desktop app.\n"
         "Description: Rangvo (formerly Universal Downloader Pro) is a free desktop app – download manager, link "
-        "grabber, torrents, player, converter, video editor, screen recorder, e-book reader and library, and PDF "
+        "grabber, torrents, player, converter, video editor, e-book reader and library, and PDF "
         "tools with OCR and signing. Everything runs on your PC; no account, no telemetry.\n"
         "Moniker: rangvo\nTags:\n- download-manager\n- pdf\n- ocr\n- ebook-reader\n- video-player\n- converter\n"
         f"ManifestType: defaultLocale\nManifestVersion: {SCHEMA}\n",

@@ -23,7 +23,8 @@ from . import paths
 REFRESH_HOURS = 12
 MAX_PLAYLIST_BYTES = 200_000_000
 MAX_EPG_BYTES = 600_000_000
-EPG_HOURS_BACK, EPG_HOURS_AHEAD = 3, 36
+EPG_HOURS_BACK, EPG_HOURS_AHEAD = 3, 48
+EPG_DAYS_CATCHUP = 7                       # Phase 145b: how far back the guide is kept for channels with catch-up
 
 
 class IptvError(Exception):
@@ -39,6 +40,13 @@ class Channel:
     tvg_id: str = ""
     source: str = ""
     headers: dict = field(default_factory=dict)   # User-Agent / Referer the provider asks for
+    # Phase 145b: what was on before (catch-up), and what this is
+    catchup: str = ""                             # "", default, append, shift, flussonic, xc, vod
+    catchup_source: str = ""
+    catchup_days: float = 0.0
+    catchup_shift: float = 0.0                    # seconds added to the times in the link (the server's own clock)
+    kind: str = "live"                            # live | radio | film | series | episode
+    num: str = ""                                 # the provider's number of it (Xtream)
 
     @property
     def key(self) -> str:
@@ -95,6 +103,19 @@ def _header_name(k: str) -> str:
             "cookie": "Cookie"}.get(low, k.strip())
 
 
+_CATCHUP = {"default": "default", "append": "append", "shift": "shift", "timeshift": "shift", "archive": "shift",
+            "flussonic": "flussonic", "flussonic-hls": "flussonic", "flussonic-ts": "flussonic", "fs": "flussonic",
+            "xc": "xc", "vod": "vod"}
+INFO: dict[tuple, dict] = {}              # (server, user) -> {"max": connections allowed, "shift": seconds}
+
+
+def _number(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def parse_m3u(text: str, source: str = "") -> tuple[list[Channel], dict]:
     """Channels and the playlist's header attributes (e.g. the TV guide link in url-tvg / x-tvg-url)."""
     chans: list[Channel] = []
@@ -133,7 +154,16 @@ def parse_m3u(text: str, source: str = "") -> tuple[list[Channel], dict]:
         else:
             url, pipe = _pipe_headers(line)
             a = attrs or {}
-            chans.append(Channel(name=name or a.get("tvg-name") or url.rsplit("/", 1)[-1], url=url,
+            h = {k: header.get(k, "") for k in ("catchup", "catchup-type", "catchup-source", "catchup-days", "catchup-correction")}
+            back = {**h, **{k: v for k, v in a.items() if v}}
+            mode = (back.get("catchup") or back.get("catchup-type") or "").strip().lower()
+            if not mode and a.get("timeshift", "").replace(".", "").strip("0"):          # (an older way to say "shift")
+                mode, back["catchup-days"] = "shift", a["timeshift"]
+            mode = _CATCHUP.get(mode, "")
+            chans.append(Channel(catchup=mode, catchup_source=back.get("catchup-source", "") if mode else "",
+                                 catchup_days=_number(back.get("catchup-days")) or 3.0 if mode else 0.0,
+                                 catchup_shift=_number(back.get("catchup-correction")) * 3600 if mode else 0.0,
+                                 name=name or a.get("tvg-name") or url.rsplit("/", 1)[-1], url=url,
                                  group=group, logo=a.get("tvg-logo", ""), tvg_id=a.get("tvg-id", ""),
                                  source=source, headers={**headers, **pipe}))
             attrs, name, group, headers = None, "", "", {}
@@ -169,6 +199,14 @@ def xtream_channels(client, server: str, user: str, password: str, source: str =
         raise IptvError("The provider refused the login (check user name and password)")
     if str(ui.get("status", "Active")).lower() not in ("active", ""):
         raise IptvError(f"The account is {ui.get('status')}")
+    srv = info.get("server_info") or {}
+    shift = 0.0                                       # (the archive's times are the server's own clock)
+    try:
+        here = datetime.strptime(str(srv["time_now"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        shift = round((here - float(srv["timestamp_now"])) / 900) * 900.0
+    except (KeyError, TypeError, ValueError):
+        pass
+    INFO[(base, user)] = {"max": int(_number(ui.get("max_connections"))), "shift": shift}
     cats = {str(c.get("category_id")): c.get("category_name", "")
             for c in (client.get(f"{base}/player_api.php?{q}&action=get_live_categories").json() or [])}
     streams = client.get(f"{base}/player_api.php?{q}&action=get_live_streams").json() or []
@@ -181,8 +219,15 @@ def xtream_channels(client, server: str, user: str, password: str, source: str =
             continue
         out.append(Channel(name=str(s.get("name") or sid).strip(), group=cats.get(str(s.get("category_id")), ""),
                            url=f"{base}/live/{quote(user, safe='')}/{quote(password, safe='')}/{sid}.{fmt}",
-                           logo=s.get("stream_icon") or "", tvg_id=s.get("epg_channel_id") or "", source=source))
+                           logo=s.get("stream_icon") or "", tvg_id=s.get("epg_channel_id") or "", source=source, num=str(sid),
+                           **({"catchup": "xc", "catchup_days": _number(s.get("tv_archive_duration")) or 1.0, "catchup_shift": shift}
+                              if str(s.get("tv_archive") or "0") not in ("0", "False") else {})))
     return out
+
+
+def source_info(src: dict) -> dict:
+    """What the provider said of this login: {"max": connections allowed (0 = not told), "shift": seconds}."""
+    return INFO.get((xtream_base(src.get("url", "")), src.get("user", "")), {}) if src.get("kind") == "xtream" else {}
 
 
 def xtream_epg(server: str, user: str, password: str) -> str:
@@ -212,10 +257,11 @@ def _norm(name: str) -> str:
 
 
 def parse_xmltv(data, wanted_ids: set[str] | None = None, wanted_names: set[str] | None = None,
-                now: float | None = None) -> dict[str, list[Programme]]:
+                now: float | None = None, back: dict[str, float] | None = None) -> dict[str, list[Programme]]:
     """Programmes per channel id, only for the channels in the playlist and only around now, so even a
     500 MB guide fits in memory. `data` is bytes or a file path (.xml or .xml.gz).
-    Channels without tvg-id are matched by name ("_name:<normalised>")."""
+    Channels without tvg-id are matched by name ("_name:<normalised>"). `back`: key -> seconds to keep from before now
+    (channels with catch-up)."""
     if isinstance(data, (bytes, bytearray)):
         raw = io.BytesIO(data)
     else:
@@ -224,12 +270,12 @@ def parse_xmltv(data, wanted_ids: set[str] | None = None, wanted_names: set[str]
         gz = raw.read(2) == b"\x1f\x8b"
         raw.seek(0)
         stream = gzip.GzipFile(fileobj=raw) if gz else raw
-        return _parse_xmltv(stream, wanted_ids, wanted_names, time.time() if now is None else now)
+        return _parse_xmltv(stream, wanted_ids, wanted_names, time.time() if now is None else now, back or {})
     finally:
         raw.close()
 
 
-def _parse_xmltv(stream, wanted_ids, wanted_names, now) -> dict[str, list[Programme]]:
+def _parse_xmltv(stream, wanted_ids, wanted_names, now, back) -> dict[str, list[Programme]]:
     lo, hi = now - EPG_HOURS_BACK * 3600, now + EPG_HOURS_AHEAD * 3600
     names: dict[str, str] = {}                 # guide channel id -> normalised display name
     out: dict[str, list[Programme]] = {}
@@ -256,11 +302,13 @@ def _parse_xmltv(stream, wanted_ids, wanted_names, now) -> dict[str, list[Progra
                 start = _xmltv_time(el.get("start", "")) if keys else 0.0
                 if start:
                     stop = _xmltv_time(el.get("stop", ""))       # 0 = not given: until the next programme
-                    if (stop or start + 6 * 3600) >= lo and start <= hi:
+                    end = stop or start + 6 * 3600
+                    if start <= hi and (end >= lo or any(end >= now - back.get(k, 0.0) for k in keys)):
                         p = Programme(start, stop, (el.findtext("title") or "").strip(),
                                       (el.findtext("desc") or "").strip()[:600])
                         for k in keys:
-                            out.setdefault(k, []).append(p)
+                            if end >= lo or end >= now - back.get(k, 0.0):
+                                out.setdefault(k, []).append(p)
             else:
                 continue
             el.clear()
@@ -277,11 +325,14 @@ def _parse_xmltv(stream, wanted_ids, wanted_names, now) -> dict[str, list[Progra
     return out
 
 
+def programmes(guide: dict[str, list[Programme]], ch: Channel) -> list[Programme]:
+    """All that the guide has for this channel, in order."""
+    return (guide.get(ch.tvg_id) if ch.tvg_id else None) or guide.get("_name:" + _norm(ch.name)) or []
+
+
 def now_next(guide: dict[str, list[Programme]], ch: Channel, now: float | None = None):
     now = time.time() if now is None else now
-    progs = guide.get(ch.tvg_id) if ch.tvg_id else None
-    if not progs:
-        progs = guide.get("_name:" + _norm(ch.name)) or []
+    progs = programmes(guide, ch)
     cur = next((p for p in progs if p.start <= now < p.stop), None)
     nxt = next((p for p in progs if p.start >= (cur.stop if cur else now)), None)
     return cur, nxt
@@ -402,6 +453,8 @@ def _show_password(text: str, src: dict) -> str:
 
 def _read_cache(path, src: dict, name: str) -> tuple[list[Channel], str]:
     data = json.loads(_show_password(path.read_text(encoding="utf-8"), src))
+    if data.get("info") and src.get("kind") == "xtream":
+        INFO.setdefault((xtream_base(src["url"]), src.get("user", "")), data["info"])
     return [Channel(**{**c, "source": name}) for c in data["channels"]], src.get("epg") or data.get("epg", "")
 
 
@@ -427,7 +480,8 @@ def load_source(client, src: dict, force: bool = False) -> tuple[list[Channel], 
         if path.exists():                       # offline / server down: use the last good copy
             return _read_cache(path, src, name)
         raise
-    _atomic_write(path, _hide_password(json.dumps({"channels": [asdict(c) for c in chans], "epg": epg}),
+    _atomic_write(path, _hide_password(json.dumps({"channels": [asdict(c) for c in chans], "epg": epg,
+                                                    "info": source_info(src)}),
                                        src).encode("utf-8"))
     return chans, src.get("epg") or epg
 
@@ -446,7 +500,8 @@ def load_guide(client, url: str, channels: list[Channel], force: bool = False) -
                 raise
     ids = {c.tvg_id for c in channels if c.tvg_id}
     names = {_norm(c.name) for c in channels if not c.tvg_id}
-    return parse_xmltv(str(path), ids, names)
+    back = {c.tvg_id or "_name:" + _norm(c.name): min(EPG_DAYS_CATCHUP, c.catchup_days) * 86400 for c in channels if c.catchup}
+    return parse_xmltv(str(path), ids, names, back=back)
 
 
 def forget_source(src: dict) -> None:

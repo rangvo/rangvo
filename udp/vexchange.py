@@ -281,7 +281,7 @@ def import_otio(path: str) -> tuple[ve.Project, list[str]]:
                     b.note(f"The effect “{fx.get('effect_name') or fx.get('name')}” was left out")
             if um:                                         # (this app's own: every setting back)
                 for k in ("gain_db", "fit", "props", "keys", "trans", "gen", "fade_in", "fade_out", "speed",
-                          "reverse", "ramp", "grade", "pan", "channels", "afx", "vol_keys", "flow", "link"):
+                          "reverse", "ramp", "grade", "look_group", "pan", "channels", "afx", "vol_keys", "flow", "link"):
                     if k in um:
                         extra[k] = copy.deepcopy(um[k])
             else:
@@ -300,6 +300,8 @@ def import_otio(path: str) -> tuple[ve.Project, list[str]]:
         p = b.finish(meta["width"], meta["height"])
     else:
         p = b.finish()
+    if isinstance(meta.get("grades"), dict):                    # (30 Dec 2026: the groups' and the film's colour)
+        p.grades = {str(k): copy.deepcopy(v) for k, v in meta["grades"].items() if isinstance(v, dict) and v}
     if "master_db" in meta:
         p.set_master(volume_db=meta.get("master_db") or 0.0, fx=meta.get("master_fx") or [])
     if not any(c.link for c in p.clips):
@@ -567,7 +569,7 @@ def export_xmeml(p: ve.Project, path: str, name: str = "") -> list[str]:
                         lk = ET.SubElement(ci, "link")
                         ET.SubElement(lk, "linkclipref").text = ids[o.id]
                         ET.SubElement(lk, "mediatype").text = p.track(o.track).kind
-                if (c.grade or not c.plain()) and kind == "video":
+                if (p.grade_of(c) or not c.plain()) and kind == "video":
                     notes.append("Motion, colour and keyframes stay in this app (Final Cut XML gets the cuts)")
                 if kind == "audio" and (c.afx or c.vol_keys):
                     notes.append("Sound effects and volume keyframes stay in this app")
@@ -905,7 +907,8 @@ def archive(p: ve.Project, folder: str, name: str, progress=None, stop=None) -> 
     os.makedirs(media_dir, exist_ok=True)
     used = {c.media for c in q.clips}
     todo = [m for m in q.media.values() if not m.generated and m.id in used]
-    luts = sorted({(c.grade or {}).get("lut") for c in q.clips if (c.grade or {}).get("lut")})
+    graded = [g for g in [*(c.grade for c in q.clips), *q.grades.values()] if g and g.get("lut")]
+    luts = sorted({g["lut"] for g in graded})
     total = sum(os.path.getsize(m.path) for m in todo if os.path.isfile(m.path)) + \
         sum(os.path.getsize(f) for f in luts if os.path.isfile(f))
     done = 0
@@ -955,10 +958,8 @@ def archive(p: ve.Project, folder: str, name: str, progress=None, stop=None) -> 
                 moved[f] = dst
             else:
                 notes.append(f"Not copied (missing): {f}")
-        for c in q.clips:
-            lut = (c.grade or {}).get("lut")
-            if lut in moved:
-                c.grade["lut"] = moved[lut]
+        for g in graded:
+            g["lut"] = moved.get(g["lut"], g["lut"])
     q.media = {k: v for k, v in q.media.items() if v.generated or k in used}
     safe = re.sub(r'[<>:"/\\|?*]', "_", name or "Project").strip() or "Project"
     out = ve.save(q, os.path.join(folder, safe + ".udpvideo"))

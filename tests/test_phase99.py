@@ -1,5 +1,5 @@
 """Phase 99 – trust and calm fixes: the name Rangvo where Windows shows the app, "Idle", deleted / failed rows,
-Find Files' language, drop-down lists, the REC pill, the folded menu in PDF Tools and the Player's video area."""
+Find Files' language, drop-down lists, the folded menu in PDF Tools and the Player's video area."""
 from __future__ import annotations
 
 import os
@@ -203,49 +203,6 @@ def test_every_drop_down_list_opens_below_its_box(qapp_85):  # noqa: F811
     box.close()
 
 
-# ------------------------------------------------------------------ 4. the REC pill
-def test_the_rec_pill_starts_bottom_centre_outside_the_area_and_remembers_a_drag(qapp_85, settings,  # noqa: F811
-                                                                                   monkeypatch):
-    from PySide6.QtCore import QEvent, QPointF, QRect, Qt
-    from PySide6.QtGui import QGuiApplication, QMouseEvent
-    from udp import config
-    from udp.gui.recorder_page import StopBar, capture_hiding_works, hide_from_capture
-    monkeypatch.setattr(config, "save", lambda *a, **k: None)
-    sc = QGuiApplication.primaryScreen().availableGeometry()
-    bar = StopBar(settings)
-    g = QRect(bar.pos(), bar.sizeHint())
-    assert abs(g.center().x() - sc.center().x()) <= 2 and sc.bottom() - g.bottom() <= StopBar.MARGIN + 2
-    assert g.top() > sc.top() + sc.height() // 2                   # (never up by the other programs' toolbars)
-    bar.close()
-    # a recorded area at the bottom: the pill goes outside it
-    area = QRect(sc.left() + 100, sc.bottom() - 300, sc.width() - 200, 300)
-    bar = StopBar(settings, area)
-    assert not QRect(bar.pos(), bar.sizeHint()).intersects(area) and sc.contains(QRect(bar.pos(), bar.sizeHint()))
-    # dragged: remembered for next time
-    bar.show()
-    qapp_85.processEvents()
-    start = bar.frameGeometry().topLeft() + bar.label.geometry().center()
-    for t, pos, btn in ((QEvent.MouseButtonPress, start, Qt.LeftButton), (QEvent.MouseMove, start - type(start)(150, 120), Qt.LeftButton),
-                        (QEvent.MouseButtonRelease, start - type(start)(150, 120), Qt.NoButton)):
-        ev = QMouseEvent(t, QPointF(bar.mapFromGlobal(pos)), QPointF(pos), Qt.LeftButton, btn, Qt.NoModifier)
-        {QEvent.MouseButtonPress: bar.mousePressEvent, QEvent.MouseMove: bar.mouseMoveEvent,
-         QEvent.MouseButtonRelease: bar.mouseReleaseEvent}[t](ev)
-    assert settings.rec_pill_pos == [bar.x(), bar.y()]
-    moved = bar.pos()
-    bar.close()
-    again = StopBar(settings)
-    assert again.pos() == moved
-    again.close()
-    if sys.platform != "win32":
-        assert not capture_hiding_works() and hide_from_capture(again) is False   # (older / other: nothing changes)
-    assert settings.rec_pill_hidden is True                        # (on by default)
-
-
-def test_the_recorder_offers_the_switch_only_where_it_works(qapp_85, settings, monkeypatch):  # noqa: F811
-    from udp.gui import recorder_page as rp
-    page = rp.RecorderPage(settings)
-    assert page.pill_hidden.isChecked() and page.pill_hidden.isHidden() == (not rp.capture_hiding_works())
-    assert len(page.pill_hidden.toolTip()) <= 45
 
 
 # ------------------------------------------------------------------ 5. the folded menu; the Player's video area

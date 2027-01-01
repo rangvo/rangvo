@@ -266,7 +266,7 @@ def test_the_extension_reads_pages_for_the_app():
         js = open(os.path.join(root, folder, "background.js"), encoding="utf-8").read()
         assert 'm.cmd === "page"' in js and "readPageForApp" in js and "ext.tabs.remove(tab.id)" in js
         man = json.load(open(os.path.join(root, folder, "manifest.json"), encoding="utf-8"))
-        assert man["version"] == "1.7.0"
+        assert man["version"] == "1.8.0"          # (Phase 142 step 2: "Take exactly this" came in)
 
 
 def test_the_typing_box_lives_in_its_own_module():

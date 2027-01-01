@@ -22,18 +22,23 @@ from PySide6.QtWidgets import (QAbstractItemView, QInputDialog, QAbstractSlider,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox,
-                               QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
+                               QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
+from shiboken6 import isValid
+
 from .help_tips import moved_to_help  # Phase 88: the explanations live in Settings → Help & tips
+from .steps import Stepwise
 from .. import mpv_setup, paths
 from .. import player_core as pc
 from .. import player_keys as pk
 from ..config import Settings
 from ..utils import CATEGORIES
-from . import ready, theme
+from . import drops, ready, sound_out, theme
 from .bridge import init_ui_relay as init_relay
 from .bridge import run_in_thread, ui
+from .player_film import FilmParts
+from .seek_bar import JumpSlider, SeekBar, clock
 
 MEDIA_EXTS = CATEGORIES["Video"] | CATEGORIES["Music"] | {".m2ts", ".mts", ".vob", ".dat", ".ts", ".ogv",
                                                          ".3gp", ".rm", ".rmvb", ".asf", ".divx", ".f4v",
@@ -41,20 +46,39 @@ MEDIA_EXTS = CATEGORIES["Video"] | CATEGORIES["Music"] | {".m2ts", ".mts", ".vob
 PLAYLIST_EXTS = {".m3u", ".m3u8", ".pls"}
 
 
-def _t(secs: float | None) -> str:
-    s = int(max(0, secs or 0))
-    h, r = divmod(s, 3600)
-    return f"{h}:{r // 60:02d}:{r % 60:02d}" if h else f"{r // 60}:{r % 60:02d}"
+_t = clock
+
+
+def _until_free(path: str, most: float = 2.0) -> None:
+    """Windows: wait until nobody has this file open any more (Qt's engine closes it a moment later, in a thread of its own).
+    A file that is open can't be renamed, not even to its own name."""
+    import sys
+    if sys.platform != "win32" or not os.path.isfile(path):
+        return
+    end = time.monotonic() + most
+    while time.monotonic() < end:
+        try:
+            os.rename(path, path)
+            return
+        except OSError:
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            time.sleep(0.03)
 
 
 def _is_media_path(p: str) -> bool:
     return os.path.splitext(p)[1].lower() in MEDIA_EXTS or p.lower().endswith(".part")
 
 
+# Options only newer builds of mpv know: Windows' media keys and its small player over the volume (also while another program
+# is in front), and one that plays with the system's own media controls.
+NEW_OPTS = {"media_controls": "yes"} if os.name == "nt" else {}
+
+
 # ====================================================================== engines
 class MpvEngine(QObject):
     """libmpv embedded in a native child window."""
     key = Signal(str)                   # key pressed while the video has focus (from mpv's thread)
+    started = Signal()                  # Phase 145b: mpv is there (made in a thread)
     full = True
 
     def __init__(self, mpvmod, settings: Settings):
@@ -76,7 +100,16 @@ class MpvEngine(QObject):
                             encoding="utf-8")
         self._mpvmod = mpvmod
         self.p = None
+        self._starting: threading.Thread | None = None      # Phase 145b: mpv being made
+        self._made: tuple = (None, None)                    # (what the thread made, or why not)
+        self._late: list[tuple] = []                        # set meanwhile, and the film to play once it is there
+        self._then: tuple | None = None
+        self.started.connect(self._adopt)
         self.closed = False                      # (Phase 109: set by terminate())
+        self.source = ""                         # Phase 145b: what was given to mpv last
+        self._live, self._own = False, None      # (its settings for live TV are on; its own ones)
+        from ..hardware import _ram_gb
+        self.keep_bytes = int(max(128.0, min(1024.0, _ram_gb() * 1024 / 12)) * 2 ** 20)
         self.errors: list[str] = []
         self.version = ""
         self.headless = QGuiApplication.platformName() in ("offscreen", "minimal")
@@ -85,14 +118,13 @@ class MpvEngine(QObject):
                     sub_auto="fuzzy", audio_file_auto="fuzzy", hwdec="auto-safe" if settings.player_hwdec else "no",
                     screenshot_format="png", audio_display="embedded-first", volume_max=settings.player_max_volume,
                     slang=settings.player_sub_lang or "", alang=settings.player_audio_lang or "",
-                    force_window="yes", cursor_autohide=1500, script_opts="osc-visibility=never")
+                    force_window="yes", cursor_autohide=1500, script_opts="osc-visibility=never",
+                    **mpv_setup.KEEP_SOUND)
         if self.headless:
             self.opts.update(vo="null", ao="null", force_window="no")
         self._decode = mpvmod.lazy_decoder
         self._bindings: dict[str, str] = {}      # mpv key -> player action ("" = do nothing)
         self._registered = {}
-        if self.headless:
-            self.ensure()
 
     def repaint_surface(self) -> None:
         """Phase 99: the video area is a native window that mpv draws only when a frame changes – paused or idle,
@@ -117,10 +149,57 @@ class MpvEngine(QObject):
             return self.p
         if self.closed:                              # (Phase 109: a closed Player never starts mpv again)
             raise RuntimeError("The player has been closed.")
+        if self._starting is not None:
+            self._starting.join()
+        else:
+            self._make(self._all_opts())
+        self._adopt()
+        if self.p is None:
+            raise RuntimeError(str(self._made[1]) or "The player engine didn't start.")
+        return self.p
+
+    def start(self) -> None:
+        """Phase 145b: mpv is made in a thread – loading its library's parts, the graphics card and the sound device held the
+        window 0.4 s here and 1.6 s on the owner's PC. What is set or loaded meanwhile is done when it is there."""
+        if self.p is None and self._starting is None and not self.closed:
+            opts = self._all_opts()
+            self._starting = threading.Thread(target=self._make, args=(opts, True), daemon=True, name="player-engine")
+            self._starting.start()
+
+    def _all_opts(self) -> dict:
         opts = dict(self.opts)
         if not self.headless:
             opts["wid"] = str(int(self.widget.winId()))
-        self.p = mpv_setup.track(self._mpvmod.MPV(log_handler=self._log, loglevel="error", **opts))
+        return opts
+
+    def _make(self, opts: dict, tell: bool = False) -> None:
+        try:
+            for extra in (NEW_OPTS, {}):                       # (an older mpv doesn't know all of them)
+                try:
+                    self._made = (self._mpvmod.MPV(log_handler=self._log, loglevel="error", **extra, **opts), None)
+                    break
+                except (AttributeError, ValueError, TypeError) as e:
+                    if not extra:
+                        raise
+                    self.errors.append(f"option: {e}")
+        except Exception as e:  # noqa: BLE001 – (said where the film should be: _start_engine / play)
+            self._made = (None, e)
+        if tell:
+            self.started.emit()
+
+    def _adopt(self) -> None:
+        """(In the window's thread.) The new mpv is put to use."""
+        if self.p is not None or (self._starting is not None and self._starting.is_alive()):
+            return
+        made, self._starting = self._made[0], None
+        if made is None:
+            return
+        self._made = (None, None)
+        self.p = mpv_setup.track(made, self.headless)
+        sound_out.follow()                                     # (a speaker switched on later is heard at once)
+        if self.closed:                                        # (closed while it was being made)
+            return self.terminate()
+        self.errors.clear()
         self.version = str(self.p.mpv_version).replace("mpv ", "")
         for keydef in ("q", "Q", "CLOSE_WIN"):          # mpv's "quit" would shut the engine down
             try:
@@ -129,7 +208,12 @@ class MpvEngine(QObject):
                 pass
         self._registered: dict[str, str] = {}
         self.set_bindings(self._bindings)
-        return self.p
+        late, self._late = self._late, []
+        for prop, value in late:
+            self.set(prop, value)
+        then, self._then = self._then, None
+        if then is not None:
+            self.load(*then)
 
     def _log(self, level, prefix, text):
         self.errors = (self.errors + [f"{prefix}: {text.strip()}"])[-20:]
@@ -137,8 +221,14 @@ class MpvEngine(QObject):
     # ---------------------------------------------------------------- control
     def load(self, src: str, options: dict | None = None, start: float = 0, audio_files: list | None = None,
              headers: dict | None = None):
+        if self.p is None and not self.headless and not self.closed:
+            self.start()
+            self._then = (src, options, start, audio_files, headers)
+            return
         self.ensure()
-        for k, v in (options or {}).items():
+        options = dict(options or {})
+        self._for_live(bool(options.pop("#live", False)))
+        for k, v in options.items():
             self.set(k, v)
         self.set("http-header-fields", [f"{k}: {v}" for k, v in (headers or {}).items()])
         self.set("audio-files", list(audio_files or []))      # separate audio stream (web videos)
@@ -146,6 +236,7 @@ class MpvEngine(QObject):
         if start:
             file_opts["start"] = f"{float(start):.3f}"
         self.errors.clear()
+        self.source = src
         self.p.loadfile(src, "replace", **file_opts)
         self.p.pause = False
 
@@ -159,11 +250,29 @@ class MpvEngine(QObject):
         self.set("pause", True)
 
     def stop(self):
+        self._then = None
         try:
             if self.p is not None:
                 self.p.command("stop")
         except Exception:  # noqa: BLE001
             pass
+
+    def scrub(self, secs: float) -> None:
+        """While the knob is dragged: the nearest key frame, at once (the exact place comes when it is let go)."""
+        try:
+            if self.p is not None:
+                self.p.seek(secs, "absolute", "keyframes")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def chapters(self) -> list[tuple[float, str]]:
+        out = []
+        for i, c in enumerate(self._get("chapter-list", []) or []):
+            try:
+                out.append((float(c.get("time") or 0.0), str(c.get("title") or f"Chapter {i + 1}")))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return out
 
     def seek(self, secs: float, relative: bool = False):
         try:
@@ -202,6 +311,8 @@ class MpvEngine(QObject):
     def set(self, prop: str, value):
         if self.p is None:
             self.opts[prop.replace("-", "_")] = value     # applied when mpv starts
+            if self._starting is not None:
+                self._late.append((prop, value))
             return
         try:
             self.p._set_property(prop, value)
@@ -215,8 +326,79 @@ class MpvEngine(QObject):
             return []
 
     def set_track(self, kind: str, tid):
-        prop = {"audio": "aid", "sub": "sid", "video": "vid"}[kind]
+        prop = {"audio": "aid", "sub": "sid", "video": "vid", "sub2": "secondary-sid"}[kind]
         self.set(prop, tid if tid not in (None, 0, "") else "no")
+
+    # ---- Phase 145b
+    LIVE = {"cache": "yes", "demuxer-seekable-cache": "yes", "demuxer-max-bytes": "", "demuxer-max-back-bytes": ""}
+
+    def _for_live(self, live: bool) -> None:
+        """Live TV keeps what was sent in memory (pause, go back); a film gets back what it had before (mpv.conf counts)."""
+        if live == self._live:
+            return
+        if self._own is None:
+            self._own = {k: self._get(f"options/{k}", None) for k in self.LIVE}
+        self._live = live
+        for k, v in self.LIVE.items():
+            v = (v or str(self.keep_bytes)) if live else self._own[k]
+            if v is not None:
+                self.set(k, v)
+
+    def live_range(self) -> tuple[float, float] | None:
+        """The part of a live stream that is kept: (from, to) – None: a film that can be moved in freely, or nothing yet."""
+        if self._get("seekable", False) and not self._get("partially-seekable", False):
+            return None
+        got = self._get("demuxer-cache-state", {})
+        pos = self._get("time-pos", None)
+        for r in (got.get("seekable-ranges") or []) if isinstance(got, dict) and pos is not None else []:
+            a, b = float(r.get("start", 0.0)), float(r.get("end", 0.0))
+            if a - 2 <= pos <= b + 2:
+                return a, b
+        return None
+
+    def film_there(self) -> bool:
+        """The film given last is open and its tracks are known (just after `load` mpv still tells of the one before)."""
+        return bool(self.source) and self._get("path", "") == self.source and self._get("time-pos", None) is not None \
+            and bool(self.tracks())
+
+    def track_id(self, kind: str) -> int:
+        """The number of the track that is on ("audio", "sub", "sub2"); 0 = none."""
+        try:
+            return int(self._get(f"current-tracks/{kind}/id", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def metadata(self) -> dict:
+        got = self._get("metadata", {})
+        return got if isinstance(got, dict) else {}
+
+    def load_subtitle(self, path: str) -> None:
+        """Into the list, not shown."""
+        try:
+            self.ensure().sub_add(path, "auto")
+        except Exception as e:  # noqa: BLE001 – (damaged: the film plays without it)
+            self.errors.append(f"subtitle: {e}")
+
+    def fresh_subtitle(self, path: str) -> None:
+        """A subtitle file that is still being written: read again, at the place (first, second, off) where it was; new = shown."""
+        def find():
+            return next((t for t in self.tracks() if t.get("type") == "sub" and
+                         os.path.normcase(str(t.get("external-filename") or "")) == os.path.normcase(path)), None)
+        try:
+            old = find()
+            if old is None:
+                self.ensure().sub_add(path, "select")
+                return
+            main, second = self.track_id("sub"), self.track_id("sub2")
+            self.p.command("sub-remove", old["id"])
+            self.p.sub_add(path, "auto")
+            new = find()
+            if new is not None and main == old["id"]:
+                self.set_track("sub", new["id"])
+            elif new is not None and second == old["id"]:
+                self.set_track("sub2", new["id"])
+        except Exception as e:  # noqa: BLE001
+            self.errors.append(f"subtitle: {e}")
 
     def add_subtitle(self, path: str):
         self.ensure().sub_add(path, "select")
@@ -294,6 +476,11 @@ class MpvEngine(QObject):
         """Phase 109: the engine lets go of mpv *before* stopping it – a later stop / seek / key / text on screen
         finds no player and does nothing (python-mpv's commands on a stopped player crashed the whole app)."""
         self.closed = True
+        if self._starting is not None:                         # (Phase 145b: closed while it was starting)
+            self._starting.join(10)
+            self._starting = None
+            if self.p is None and self._made[0] is not None:
+                self.p = mpv_setup.track(self._made[0])
         p, self.p = self.p, None
         mpv_setup.stop(p)
 
@@ -313,6 +500,9 @@ class QtEngine(QObject):
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
+        out = sound_out.follow()
+        if out is not None:                                    # (a speaker switched on later is heard at once)
+            out.changed.connect(self._other_card)
         self.widget = QVideoWidget()
         self.widget.setStyleSheet("background:black;")
         self.widget.setMinimumSize(320, 200)
@@ -321,6 +511,10 @@ class QtEngine(QObject):
             self.player.setPitchCompensation(True)
         self.errors: list[str] = []
         self.player.errorOccurred.connect(lambda _e, msg: self.errors.append(msg))
+
+    def _other_card(self) -> None:
+        from PySide6.QtMultimedia import QMediaDevices
+        self.audio.setDevice(QMediaDevices.defaultAudioOutput())
 
     def load(self, src, options=None, start=0, audio_files=None, headers=None):
         self.errors.clear()
@@ -402,6 +596,12 @@ class QtEngine(QObject):
 
     def show_text(self, text, ms=1600):
         pass
+
+    def scrub(self, secs):
+        self.seek(secs)
+
+    def chapters(self):
+        return []
 
     def frame_step(self, back=False):
         pass
@@ -516,7 +716,7 @@ class SubtitleDialog(QDialog):
         self.table.verticalHeader().hide()
         self.table.doubleClicked.connect(self._download)
         self.status = QLabel("“Exact” = made for this very file (matched by its hash).", objectName="hint")
-        self.dl = QPushButton(theme.icon("download", "#ffffff"), "Download && load", objectName="primary")
+        self.dl = QPushButton(theme.icon("download", "ON_ACCENT"), "Download && load", objectName="primary")
         self.dl.clicked.connect(self._download)
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
@@ -610,7 +810,7 @@ class DiscDialog(QDialog):
         for label, v in (("MP3", "mp3"), ("FLAC (lossless)", "flac"), ("M4A (AAC)", "m4a"), ("WAV", "wav"),
                          ("Opus", "opus")):
             self.fmt.addItem(label, v)
-        self.play_b = QPushButton(theme.icon("play", "#ffffff"), "Play", objectName="primary")
+        self.play_b = QPushButton(theme.icon("play", "ON_ACCENT"), "Play", objectName="primary")
         self.play_b.clicked.connect(self._play)
         self.rip_b = QPushButton(theme.icon("music-box-multiple-outline"), "Rip audio to…")
         self.rip_b.clicked.connect(self._rip)
@@ -804,7 +1004,7 @@ class CastDialog(QDialog):
                            objectName="hint", wordWrap=True)
         again = QPushButton(theme.icon("refresh"), "Search again")
         again.clicked.connect(self._scan)
-        ok = QPushButton(theme.icon("cast", "#ffffff"), "Cast", objectName="primary")
+        ok = QPushButton(theme.icon("cast", "ON_ACCENT"), "Cast", objectName="primary")
         ok.clicked.connect(self._ok)
         row = QHBoxLayout()
         row.addWidget(again)
@@ -862,12 +1062,12 @@ class FullscreenBar(QFrame):
         self.setFocusPolicy(Qt.NoFocus)
         self.info = QLabel("", objectName="hint")
         self.title = QLabel("")
-        self.seek = QSlider(Qt.Horizontal)
-        self.seek.setRange(0, 0)
+        self.seek = SeekBar()
         self.seek.setFocusPolicy(Qt.NoFocus)
+        self.seek.scrub.connect(page._scrub)
         self.seek.sliderReleased.connect(lambda: page._seek_abs(self.seek.value() / 10))
         self.time = QLabel("0:00 / 0:00", objectName="hint")
-        self.vol = QSlider(Qt.Horizontal)
+        self.vol = JumpSlider(Qt.Horizontal)
         self.vol.setFixedWidth(110)
         self.vol.setFocusPolicy(Qt.NoFocus)
         self.vol.setRange(page.vol.minimum(), page.vol.maximum())
@@ -918,7 +1118,7 @@ class FullscreenBar(QFrame):
         if not self.seek.isSliderDown():
             self.seek.setRange(0, int(st["dur"] * 10))
             self.seek.setValue(int(st["pos"] * 10))
-        self.time.setText(f"{_t(st['pos'])} / {_t(st['dur'])}")
+        self.time.setText(self.page._time_text(st))
         self.play.setIcon(theme.icon("play" if st["paused"] or st["idle"] else "pause"))
         self.mute.setIcon(theme.icon("volume-off" if st["muted"] else "volume-high"))
         if self.vol.value() != self.page.vol.value():
@@ -928,7 +1128,19 @@ class FullscreenBar(QFrame):
 
 
 # ====================================================================== page
-class PlayerPage(QWidget):
+class SideTabs(QTabWidget):
+    """Phase 139: the side panel, which tells the page when it gets another width (`PlayerPage._fit_tabs`)."""
+
+    def __init__(self, page):
+        super().__init__()
+        self._page = page
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._page._fit_tabs()
+
+
+class PlayerPage(QWidget, Stepwise, FilmParts):
     immersive = Signal(bool, bool)            # (minimal view, full screen) -> main window hides its chrome
     pip_requested = Signal(bool)              # picture-in-picture on / off (the main window's LayoutManager)
     convert_requested = Signal(list)
@@ -936,12 +1148,16 @@ class PlayerPage(QWidget):
     burn_subs_requested = Signal(str, str)    # Phase 66: video, the subtitle file shown now ("" = choose there)
     remote_cmd = Signal(str, object, object)  # from the phone remote's thread: action, value, playlist check
 
-    def __init__(self, settings: Settings | None = None, parent=None):
+    def __init__(self, settings: Settings | None = None, parent=None, in_steps: bool = False):
         super().__init__(parent)
+        self.start_making(self._make(settings), in_steps)
+
+    def _make(self, settings: Settings | None):
         init_relay()
         from .. import config
         self.s = settings or config.load()
         self.engine = make_engine(self.s)
+        yield
         self.engine.key.connect(self._engine_key)
         self.current = ""                   # path or URL playing
         self.current_title = ""
@@ -1003,6 +1219,8 @@ class PlayerPage(QWidget):
         tm.addSeparator()
         self.scripts_a = tm.addAction(theme.icon("puzzle-outline"), "Extensions: open scripts folder…",
                                       self._open_scripts)
+        self.engine_a = tm.addAction("")                    # (Phase 139: the version was on the page all the time)
+        self.engine_a.setEnabled(False)
         tools.setMenu(tm)
         tools.setPopupMode(QToolButton.InstantPopup)
         self.engine_label = QLabel(objectName="hint")
@@ -1021,22 +1239,32 @@ class PlayerPage(QWidget):
         tb.addWidget(self.panel_b)
 
         # ---------------------------------------------------------- video + side panel
-        self.side = QTabWidget()
+        self.side = SideTabs(self)
         self.side.setMinimumWidth(420)
         self.side.setUsesScrollButtons(False)
         self.side.setStyleSheet("QTabBar::tab { padding: 7px 9px; }")
         self.side.addTab(self._playlist_tab(), theme.icon("playlist-play"), "Playlist")
         self.side.addTab(self._tracks_tab(), theme.icon("subtitles-outline"), "Tracks")
+        yield
         self.side.addTab(self._audio_tab(), theme.icon("equalizer-outline"), "Audio")
+        yield
         self.side.addTab(self._video_tab(), theme.icon("tune-variant"), "Video")
         self.side.addTab(self._marks_tab(), theme.icon("bookmark-outline"), "Marks")       # Phase 64
+        yield
+        self._make_film_parts()
         from .tv_panel import TvPanel
         self.tv = TvPanel(self.s)
         self.tv.play.connect(self.play_channel)
+        self.tv.play_film.connect(self.play_tv_film)
+        self.tv.said.connect(self._tv_said)
+        self.tv.planner.file_wanted.connect(lambda f: self.add([f]))
         self.tv.reconnect.connect(lambda ch: self.play_channel(ch, reconnect=True))
         self.tv.stop_requested.connect(lambda: (self.stop(), setattr(self, "_last_channel", None)))
         self.side.addTab(self.tv, theme.icon("television-classic"), "TV")
         self.side.setIconSize(QSize(16, 16))
+        self._side_names = [self.side.tabText(i) for i in range(self.side.count())]     # Phase 139 (_fit_tabs)
+        self.side.currentChanged.connect(lambda _i: (self._fit_tabs(), self._load_lines()))
+        yield
 
         self.cast_bar = QFrame(objectName="card")
         cb = QHBoxLayout(self.cast_bar)
@@ -1048,17 +1276,23 @@ class PlayerPage(QWidget):
         cb.addWidget(stop_cast)
         self.cast_bar.hide()
 
-        stage = QWidget()
+        stage = QWidget(objectName="mediaRoom")
+        stage.setAttribute(Qt.WA_StyledBackground, True)             # (Phase 141: pure grey around the video)
         sl = QVBoxLayout(stage)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(4)
-        sl.addWidget(self.engine.widget, 1)
+        self.home = self._make_home()                                # Phase 145b: "Continue watching" while nothing plays
+        self.stage = QStackedWidget()
+        self.stage.addWidget(self.home)
+        self.stage.addWidget(self.engine.widget)
+        sl.addWidget(self.stage, 1)
         sl.addWidget(self.cast_bar)
         self.split = QSplitter()
         self.split.addWidget(stage)
         self.split.addWidget(self.side)
         self.split.setStretchFactor(0, 1)
         self.split.setSizes([860, 390])
+        yield
 
         # ---------------------------------------------------------- controls
         self.controls = QWidget()
@@ -1066,14 +1300,20 @@ class PlayerPage(QWidget):
         cl.setContentsMargins(0, 2, 0, 0)
         cl.setSpacing(2)
         self.now = QLabel("", objectName="hint")
-        self.seek_s = QSlider(Qt.Horizontal)
-        self.seek_s.setRange(0, 0)
+        self.seek_s = SeekBar()
+        self.seek_s.scrub.connect(self._scrub)
         self.seek_s.sliderReleased.connect(lambda: self._seek_abs(self.seek_s.value() / 10))
-        self.seek_s.sliderMoved.connect(lambda v: self.time.setText(f"{_t(v / 10)} / {_t(self._dur)}"))
+        self.seek_s.sliderMoved.connect(lambda v: self.time.setText(self._time_text({"pos": v / 10, "dur": self._dur})))
         self.time = QLabel("0:00 / 0:00", objectName="hint")
         top = QHBoxLayout()
         top.addWidget(self.seek_s, 1)
         top.addWidget(self.time)
+        self.live_b = QToolButton()                        # Phase 145b: live TV that was paused: back to now
+        self.live_b.setText("Live")
+        self.live_b.setToolTip("Back to now")
+        self.live_b.clicked.connect(self.go_live)
+        self.live_b.hide()
+        top.addWidget(self.live_b)
         row = QHBoxLayout()
         self.play_b = self._cbtn("play", self.toggle, "Play / pause (Space)", big=True)
         prev_b = self._cbtn("skip-previous", lambda: self._step(-1), "Previous (P)")
@@ -1102,7 +1342,7 @@ class PlayerPage(QWidget):
         row.addWidget(self.shuffle)
         row.addStretch()
         self.mute_b = self._cbtn("volume-high", self._toggle_mute, "Mute (M)")
-        self.vol = QSlider(Qt.Horizontal)
+        self.vol = JumpSlider(Qt.Horizontal)
         self.vol.setRange(0, self.s.player_max_volume if self.engine.full else 100)
         self.vol.setValue(self.s.player_volume)
         self.vol.setFixedWidth(120)
@@ -1161,6 +1401,7 @@ class PlayerPage(QWidget):
         self._resume_hide.timeout.connect(self.resume_row.hide)
         cl.addWidget(self.now)
         cl.addWidget(self.resume_row)
+        cl.addWidget(self._make_next_row())
         cl.addLayout(top)
         cl.addLayout(row)
         for w in self.controls.findChildren(QWidget):     # clicking them keeps the keys with the Player
@@ -1168,19 +1409,28 @@ class PlayerPage(QWidget):
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        yield
         lay.addWidget(self.topbar)
         lay.addWidget(self.split, 1)
         lay.addWidget(self.controls)
         self.setAcceptDrops(True)
+        yield
 
         # one key map for the app window and the video window (see player_keys.py)
         self.fs_bar = FullscreenBar(self)
+        from ..film_peek import Peek                            # Phase 145b: pictures over the seek bar
+        self._bars = (self.seek_s, self.fs_bar.seek)
+        self.peek = Peek(lambda t, img: [b.seen.emit(t, img) for b in self._bars if isValid(b)])
+        for b in self._bars:
+            b.peek = self.peek
+        self.engine_started()
         self._cursor = None
         self._bar_seen = 0.0
         self.apply_settings()
         self._filtering = False                 # the app-wide key filter is on only while the Player is shown
 
         self._dur = 0.0
+        self._film: tuple = ("", 0)
         self.engine.set_volume(self.s.player_volume)
         self._update_engine_ui()
         self.timer = QTimer(self, interval=250)
@@ -1199,6 +1449,10 @@ class PlayerPage(QWidget):
             grp.append(a)
         shuf = m.addAction(theme.icon("shuffle-variant"), "Shuffle", lambda: self.shuffle.toggle())
         shuf.setCheckable(True)
+        nxt = m.addAction(theme.icon("skip-next"), "Next episode by itself",
+                          lambda: setattr(self.s, "player_next_episode", not self.s.player_next_episode))
+        nxt.setCheckable(True)
+        self._sleep_menu(m)
         m.addSeparator()
         ab = m.addAction(theme.icon("ab-testing"), "A-B loop\tL", lambda: self.ab_b.click())
         rec = m.addAction(theme.icon("record-rec"), "Record the stream\tCtrl+R", lambda: self.rec_b.click())
@@ -1213,6 +1467,7 @@ class PlayerPage(QWidget):
             for i, a in enumerate(grp):
                 a.setChecked(i == self.loop.currentIndex())
             shuf.setChecked(self.shuffle.isChecked())
+            nxt.setChecked(self.s.player_next_episode)
             playing = bool(self.current) or bool(getattr(self.cast, "cast", None))
             ab.setEnabled(playing)
             ab.setChecked(self.ab != [None, None])
@@ -1264,18 +1519,27 @@ class PlayerPage(QWidget):
                 ready.needs(b, lambda: self.playlist.count() > 0, "The playlist is empty")
         row.addStretch()
         lay.addLayout(row)
-        lay.addWidget(QLabel('Drag files or folders here', objectName="hint"))
+        from .empty_note import EmptyNote
+        self.empty_note = EmptyNote(self.playlist, "playlist-play", "Nothing to play yet – drop files here", "Open files…",
+                                    self._open_files)
         return w
 
     def _tracks_tab(self):
         w = QWidget()
-        form = QFormLayout(w)
+        both = QVBoxLayout(w)
+        form = QFormLayout()
+        both.addLayout(form)
         self.audio_box = QComboBox()
         self.audio_box.activated.connect(lambda: self.engine.set_track("audio", self.audio_box.currentData()))
         self.audio_delay = QDoubleSpinBox(suffix=" s", decimals=2, singleStep=0.05, minimum=-30, maximum=30)
         self.audio_delay.valueChanged.connect(lambda v: self.engine.set("audio-delay", v))
         self.sub_box = QComboBox()
-        self.sub_box.activated.connect(lambda: self.engine.set_track("sub", self.sub_box.currentData()))
+        self.sub_box.activated.connect(lambda: (self.engine.set_track("sub", self.sub_box.currentData()),
+                                                QTimer.singleShot(200, self._tracks_chosen)))
+        self.sub2_box = QComboBox()                            # Phase 145b: two at once (the second one above)
+        self.sub2_box.setToolTip("A second subtitle, shown at the top")
+        self.sub2_box.activated.connect(lambda: (self.engine.set_track("sub2", self.sub2_box.currentData()),
+                                                 QTimer.singleShot(200, self._tracks_chosen)))
         self.sub_delay = QDoubleSpinBox(suffix=" s", decimals=2, singleStep=0.1, minimum=-120, maximum=120)
         self.sub_delay.valueChanged.connect(lambda v: self.engine.set("sub-delay", v))
         self.sub_delay.setToolTip("Subtitle delay (G / H)")
@@ -1299,13 +1563,16 @@ class PlayerPage(QWidget):
         form.addRow("Audio delay", self.audio_delay)
         form.addRow(QLabel("<b>Subtitles</b>"))
         form.addRow("Subtitle track", self.sub_box)
+        form.addRow("Second subtitle", self.sub2_box)
         form.addRow("Subtitle delay", self.sub_delay)
         form.addRow("Size", self.sub_size)
         form.addRow("Position", self.sub_pos)
         form.addRow(brow)
-        form.addRow(moved_to_help())
-        self.full_only = [self.audio_delay, self.sub_delay, self.sub_size, self.sub_pos, load, find]
-        return w
+        both.addWidget(self._make_lines(), 1)
+        both.addWidget(moved_to_help())
+        self.full_only = [self.audio_delay, self.sub2_box, self.sub_delay, self.sub_size, self.sub_pos, load, find, self.lines]
+        self.tracks_tab = self._scroll(w)                      # (on a low window the lines are below, not the window higher)
+        return self.tracks_tab
 
     def _audio_tab(self):
         w = QWidget()
@@ -1439,8 +1706,27 @@ class PlayerPage(QWidget):
         sa.setWidget(w)
         return sa
 
+    # ---- Phase 139: "Marks" was cut in half and "TV" was off the panel altogether
+    def _fit_tabs(self) -> None:
+        """All names when they fit; else the open tab in words, the others as icons (their names on hover)."""
+        if not hasattr(self, "_side_names"):
+            return
+        bar, now = self.side.tabBar(), self.side.currentIndex()
+        off = {i for i in range(self.side.count()) if not self.side.widget(i).isEnabled()}
+        for i, name in enumerate(self._side_names):
+            self.side.setTabText(i, name)
+        words = bar.sizeHint().width() <= self.side.width()
+        for i, name in enumerate(self._side_names):
+            if not words and i != now:
+                self.side.setTabText(i, "")
+            if i not in off:
+                self.side.setTabToolTip(i, "" if words or i == now else name)
+
     def _update_engine_ui(self):
         full = self.engine.full
+        self.engine_a.setVisible(bool(full))
+        self.engine_a.setText(f"Engine: mpv {self.engine.version}" if full and self.engine.version else "Engine: mpv")
+        self.engine_label.setVisible(not full)
         if full:
             self.engine_label.setText(f"Engine: mpv {self.engine.version}" if self.engine.version else "Engine: mpv")
             self.get_engine_b.hide()
@@ -1578,12 +1864,15 @@ class PlayerPage(QWidget):
         self.tv.stopped()
         self._after_removed = None
         self._last_kind = "file"
+        self._item = None
         self.current, self.current_title = path, title or (os.path.basename(path) if os.path.exists(path) else path)
         self._clear_ab(quiet=True)
         self._resume_at = self.memory.resume_pos(path) if getattr(self.s, "player_resume", True) else None
         self._resume_at = self._resume_at or 0.0
         self._ended_handled = False
         self._error_shown = False
+        options = self._new_film(options)
+        self._show_stage()
         for i in range(self.playlist.count()):   # (before casting, so Next/Previous move on from here)
             if self.playlist.item(i).data(Qt.UserRole) == path:
                 self.playlist.setCurrentRow(i)
@@ -1614,7 +1903,8 @@ class PlayerPage(QWidget):
             return                              # the user picked something else meanwhile
         self._ended_handled = False
         self.current_title = r.get("title") or self.current
-        self.engine.load(r["url"], audio_files=r.get("audio"), headers=r.get("headers"), start=self._resume_at)
+        self.engine.load(r["url"], {"aid": "auto", "sid": "auto", "secondary-sid": "no"} if self.engine.full else None,
+                         audio_files=r.get("audio"), headers=r.get("headers"), start=self._resume_at)
         self.now.setText(self.current_title)
         self._show_resume()
         QTimer.singleShot(1500, self._refresh_tracks)
@@ -1627,22 +1917,25 @@ class PlayerPage(QWidget):
             self.engine.record("") if keep_recording else self.toggle_record()
         if not reconnect:
             self._remember_now()
+        self._item = None
         self._clear_ab(quiet=True)
         self._resume_at = 0.0
         self.current, self.current_title = ch.url, ch.name
         self._last_kind, self._last_channel = "tv", ch
         self._ended_handled = False
         self._error_shown = False
+        options = self._new_film({"#live": True}, remembered=False)
+        self._show_stage()
         if self.cast.cast:
             self._cast_current()
             return
-        self.engine.load(ch.url, headers=ch.headers)
+        self.engine.load(ch.url, options, headers=ch.headers)
         if keep_recording:
             base, ext = os.path.splitext(self.recording)
             m = re.match(r"(.*) \(part (\d+)\)$", base)
             self.recording = f"{m.group(1)} (part {int(m.group(2)) + 1}){ext}" if m else f"{base} (part 2){ext}"
             self.engine.record(self.recording)
-        self.now.setText("📺 " + self.tv.now_text(ch))
+        self.now.setText(("📻 " if ch.kind == "radio" else "📺 ") + self.tv.now_text(ch))
         self.osd(ch.name)
         self._reapply_fx()
         QTimer.singleShot(1500, self._refresh_tracks)
@@ -1675,12 +1968,16 @@ class PlayerPage(QWidget):
         if st["idle"] or not self.current:
             if self._last_kind == "tv" and getattr(self, "_last_channel", None) is not None:
                 self.tv.play_channel(self._last_channel)
+            elif self._last_kind == "tv_film" and self._last_item is not None:
+                self.play_tv_film(self._last_item)
             elif self.playlist.count():
                 row = self._after_removed if self._after_removed is not None else self.playlist.currentRow()
                 self.play_item(min(max(0, row), self.playlist.count() - 1))
             else:
                 self.osd("Nothing to play – open a file, a stream or a TV channel")
         else:
+            if not st["paused"] and self._live_now is not None:
+                self.osd("TV paused – it goes on from here (what is sent meanwhile is kept in memory)")
             self.engine.toggle()
 
     def stop(self):
@@ -1694,24 +1991,36 @@ class PlayerPage(QWidget):
         if self.cast.cast:
             self._stop_cast(resume=False)
         self.engine.stop()
+        self._item = None
         self.current, self.current_title = "", ""          # nothing is loaded any more
         self._ended_handled = True
         self.now.setText("")
         self.resume_row.hide()
         self._refresh_marks()
-        for box in (self.audio_box, self.sub_box):
+        for box in (self.audio_box, self.sub_box, self.sub2_box):
             box.clear()
+        self._new_film(remembered=False)
+        self._show_stage()
 
     def _seek_rel(self, secs):
         if self.cast.cast:
             pos, _d = self.cast.position()
             self.cast.seek(pos + secs)
+        elif self._live_now is not None:
+            self._live_seek(self._pos() + secs)
         else:
             self.engine.seek(secs, relative=True)
+
+    def _scrub(self, secs):
+        """The knob is being dragged: the film goes along (nearest key frame – exact when it is let go)."""
+        if not self.cast.cast and self.current:
+            self.engine.scrub(secs + (self._live_now[0] if self._live_now is not None else 0.0))
 
     def _seek_abs(self, secs):
         if self.cast.cast:
             self.cast.seek(secs)
+        elif self._live_now is not None:                       # (the bar shows only the part that is kept)
+            self._live_seek(self._live_now[0] + secs)
         else:
             self.engine.seek(secs)
 
@@ -1766,29 +2075,32 @@ class PlayerPage(QWidget):
                   "volume": self.vol.value(), "muted": False}
         else:
             st = self.engine.state()
+        self._live_state(st)
         self._dur = st["dur"]
         if not self.seek_s.isSliderDown():
             self.seek_s.setRange(0, int(st["dur"] * 10))
             self.seek_s.setValue(int(st["pos"] * 10))
-            self.time.setText(f"{_t(st['pos'])} / {_t(st['dur'])}")
+            self.time.setText(self._time_text(st))
         self.play_b.setIcon(theme.icon("play" if st["paused"] or st["idle"] else "pause"))
         self.mute_b.setIcon(theme.icon("volume-off" if st["muted"] else "volume-high"))
         if st["eof"] and not self._ended_handled and self.current and self.tv.playing_channel() is not None:
             self._ended_handled = True           # a live stream dropped: reconnect, don't jump in the playlist
             QTimer.singleShot(2000, lambda: self.tv.retry() or (self.tv.playing_channel() is not None and
                                                                 self.now.setText("The channel stopped sending.")))
+        self._film_changed(st)
+        self._poll_film(st)
         self._poll_memory(st)
         if st["eof"] and not self._ended_handled and self.current:
             self._ended_handled = True
             if self._remembered():
-                self.memory.remember(self.current, st["dur"], st["dur"], self.current_title)   # (finished: from 0)
+                self.memory.remember(self._memkey(), st["dur"], st["dur"], self.current_title)   # (finished: from 0)
             mode = self.loop.currentData()
             if mode == "one":
                 self._ended_handled = False
                 self.engine.seek(0)
                 self.engine.play()
             else:
-                self._step(1)
+                self._film_ended()
         errs = [e for e in self.engine.errors if not re.search(r"hwdevice|hwdec|cuda|vaapi|vdpau|d3d11|nvdec",
                                                                  e, re.I)]
         if errs and not st["dur"] and self.current and not self.cast.cast and not self._error_shown:
@@ -1802,10 +2114,21 @@ class PlayerPage(QWidget):
                               "playlist_id": self._playlist_id(), "max_volume": self.vol.maximum(),
                               "index": self.playlist.currentRow()}
 
+    def _film_changed(self, st: dict) -> None:
+        """Phase 145b: another film (or none), or its length known now: chapters, bookmarks and pictures for the seek bar."""
+        now = (self.current, round(st["dur"]))
+        if now != self._film:
+            self._film = now
+            path = self._current_file() if st["dur"] and not self.cast.cast else ""
+            self.peek.open(path)
+            self.peek.length(st["dur"])
+        self._show_chapters()
+
     # ================================================================ Phase 64: where you stopped, A-B loop, marks
     def _remembered(self) -> bool:
         """Files and web videos keep their place – TV channels (live) don't."""
-        return bool(self.current) and self.tv.playing_channel() is None and not self.cast.cast
+        return bool(self.current) and self.tv.playing_channel() is None and not self.cast.cast and \
+            not (self._item is not None and self._item.kind == "archive")
 
     def _remember_now(self):
         if not self._remembered():
@@ -1815,14 +2138,16 @@ class PlayerPage(QWidget):
         except Exception:  # noqa: BLE001
             return
         if st.get("dur"):
-            self.memory.remember(self.current, st["pos"], st["dur"], self.current_title)
+            self.memory.remember(self._memkey(), st["pos"], st["dur"], self.current_title)
+        self._keep_tracks()
         self.memory.save()
 
     def _poll_memory(self, st: dict):
         now = time.monotonic()
         if self._remembered() and st["dur"] and not st["idle"] and now - self._mem_tick >= 5:
             self._mem_tick = now
-            self.memory.remember(self.current, st["pos"], st["dur"], self.current_title)
+            self.memory.remember(self._memkey(), st["pos"], st["dur"], self.current_title)
+            self._keep_tracks()
             if now - getattr(self, "_mem_saved", 0) >= 30:
                 self._mem_saved = now
                 self.memory.save()
@@ -1842,7 +2167,7 @@ class PlayerPage(QWidget):
 
     def _start_over(self):
         if self.current:
-            self.memory.forget_position(self.current)
+            self.memory.forget_position(self._memkey())
             self.engine.seek(0)
             self.engine.play()
         self._resume_at = 0.0
@@ -1911,6 +2236,14 @@ class PlayerPage(QWidget):
             b.setFocusPolicy(Qt.NoFocus)
             btns.addWidget(b)
         self._marks_buttons = (add, ren, rem)
+        self._chapters: list[tuple[float, str]] = []           # Phase 145b
+        self.chapters_l = QLabel("Chapters", objectName="hint")
+        self.chapters_list = QListWidget()
+        self.chapters_list.itemActivated.connect(lambda it: self._seek_abs(it.data(Qt.UserRole)))
+        self.chapters_list.itemClicked.connect(lambda it: self._seek_abs(it.data(Qt.UserRole)))
+        for w_ in (self.chapters_l, self.chapters_list):
+            w_.hide()
+            lay.addWidget(w_, 1 if w_ is self.chapters_list else 0)
         lay.addWidget(self.marks_title)
         lay.addWidget(self.marks_list, 1)
         lay.addLayout(btns)
@@ -1928,7 +2261,7 @@ class PlayerPage(QWidget):
             self.marks_title.setText("Play a file or a web video to set bookmarks in it." if not self.current else
                                      "TV channels are live – no bookmarks there.")
             return
-        marks = self.memory.bookmarks(self.current)
+        marks = self.memory.bookmarks(self._memkey())
         self.marks_title.setText(f"Bookmarks in {self.current_title}" if marks else
                                  f"No bookmarks in {self.current_title} yet – Add here (Ctrl+B).")
         for t, name in marks:
@@ -1936,12 +2269,43 @@ class PlayerPage(QWidget):
             it.setData(Qt.UserRole, t)
             self.marks_list.addItem(it)
 
+    # ---- chapters (Phase 145b)
+    def _show_chapters(self) -> None:
+        """The film's own chapters: in the list over the bookmarks, and as gaps in the seek bar."""
+        got = self.engine.chapters() if self.current and not self.cast.cast else []
+        if got != self._chapters:
+            self._chapters = got
+            self.chapters_list.clear()
+            for t, name in got:
+                it = QListWidgetItem(f"{_t(t)}   {name}")
+                it.setData(Qt.UserRole, t)
+                self.chapters_list.addItem(it)
+            for w in (self.chapters_l, self.chapters_list):
+                w.setVisible(bool(got))
+        for b in self._bars:
+            b.show_film(got, [t for t, _n in self.memory.bookmarks(self._memkey())] if self._remembered() else [], self.ab)
+
+    def jump_chapter(self, d: int) -> None:
+        if not self._chapters:
+            self.osd("This film has no chapters")
+            return
+        pos = self._pos()
+        at = [t for t, _n in self._chapters]
+        i = next((k for k in range(len(at) - 1, -1, -1) if at[k] <= pos + 0.3), 0)
+        i = i + 1 if d > 0 else (i if pos - at[i] > 3 else i - 1)      # (back: first to this chapter's start, as on a CD)
+        if i >= len(at):
+            self.osd("The last chapter")
+            return
+        i = max(0, i)
+        self._seek_abs(at[i])
+        self.osd(f"{self._chapters[i][1]}   {_t(at[i])}")
+
     def add_bookmark(self):
         if not self._remembered():
             self.osd("Bookmarks are for files and web videos")
             return
         pos = self._pos()
-        i = self.memory.add_bookmark(self.current, pos)
+        i = self.memory.add_bookmark(self._memkey(), pos)
         self.memory.save()
         self._refresh_marks()
         if i >= 0:
@@ -1952,10 +2316,10 @@ class PlayerPage(QWidget):
         r = self.marks_list.currentRow()
         if r < 0 or not self.current:
             return
-        old = self.memory.bookmarks(self.current)[r][1]
+        old = self.memory.bookmarks(self._memkey())[r][1]
         name, ok = QInputDialog.getText(self, "Bookmark", "Name:", text=old)
         if ok:
-            self.memory.rename_bookmark(self.current, r, name)
+            self.memory.rename_bookmark(self._memkey(), r, name)
             self.memory.save()
             self._refresh_marks()
             self.marks_list.setCurrentRow(r)
@@ -1964,14 +2328,14 @@ class PlayerPage(QWidget):
         r = self.marks_list.currentRow()
         if r < 0 or not self.current:
             return
-        self.memory.remove_bookmark(self.current, r)
+        self.memory.remove_bookmark(self._memkey(), r)
         self.memory.save()
         self._refresh_marks()
 
     def jump_bookmark(self, direction: int):
         if not self._remembered():
             return
-        t = self.memory.next_bookmark(self.current, self._pos(), direction)
+        t = self.memory.next_bookmark(self._memkey(), self._pos(), direction)
         if t is None:
             self.osd("No bookmark " + ("after" if direction > 0 else "before") + " this point")
             return
@@ -1981,7 +2345,9 @@ class PlayerPage(QWidget):
     # ================================================================ tracks & subtitles
     def _refresh_tracks(self):
         tracks = self.engine.tracks()
-        for box, kind, none in ((self.audio_box, "audio", "No sound"), (self.sub_box, "sub", "Subtitles off")):
+        for box, kind, none, which in ((self.audio_box, "audio", "No sound", "audio"), (self.sub_box, "sub", "Subtitles off", "sub"),
+                                       (self.sub2_box, "sub", "Off", "sub2")):
+            on = self.engine.track_id(which) if self.engine.full else None
             box.blockSignals(True)
             box.clear()
             box.addItem(none, 0)
@@ -1992,10 +2358,15 @@ class PlayerPage(QWidget):
                 label = " · ".join(x for x in (t.get("title") or "", (t.get("lang") or "").upper(),
                                                t.get("codec") or "", "external" if t.get("external") else "") if x)
                 box.addItem(f"{t.get('id')}. {label or 'Track'}", t.get("id"))
-                if t.get("selected"):
+                if t.get("id") == on if on is not None else (t.get("selected") and which != "sub2"):
                     sel = box.count() - 1
             box.setCurrentIndex(sel)
             box.blockSignals(False)
+
+    def _tracks_chosen(self) -> None:
+        self._refresh_tracks()
+        self._keep_tracks()
+        self._load_lines()
 
     def _burn_subs(self):
         """Phase 66: Video & Audio → Converter → Burn in subtitles, with this video and the subtitles shown now."""
@@ -2003,8 +2374,9 @@ class PlayerPage(QWidget):
             return
         sub = ""
         try:
+            on = self.engine.track_id("sub") if self.engine.full else None        # (Phase 145b: not the second one)
             for t in self.engine.tracks():
-                if t.get("type") == "sub" and t.get("selected") and t.get("external-filename"):
+                if t.get("type") == "sub" and t.get("selected") and t.get("external-filename") and on in (None, t.get("id")):
                     sub = t["external-filename"]
         except Exception:  # noqa: BLE001
             pass
@@ -2030,7 +2402,7 @@ class PlayerPage(QWidget):
             QMessageBox.information(self, "Subtitles", str(e))
             return
         self.now.setText(f"Subtitles: {os.path.basename(path)}")
-        QTimer.singleShot(400, self._refresh_tracks)
+        QTimer.singleShot(400, self._tracks_chosen)
 
     def _find_subs(self):
         if not self.engine.full:
@@ -2344,15 +2716,19 @@ class PlayerPage(QWidget):
             "jump_short_back": lambda: self._jump(-short), "jump_short_fwd": lambda: self._jump(short),
             "jump_medium_back": lambda: self._jump(-medium), "jump_medium_fwd": lambda: self._jump(medium),
             "frame_next": lambda: self.engine.frame_step(False), "frame_prev": lambda: self.engine.frame_step(True),
-            "next": lambda: self._step(1), "prev": lambda: self._step(-1),
+            "next": lambda: self._next_go() if self._next_path else self._step(1), "prev": lambda: self._step(-1),
             "channel_next": lambda: self._channel(1), "channel_prev": lambda: self._channel(-1),
             "sub_cycle": self.cycle_subtitles, "audio_cycle": self.cycle_audio,
             "sub_delay_minus": lambda: self._sub_delay_step(-0.1), "sub_delay_plus": lambda: self._sub_delay_step(0.1),
+            "channel_last": lambda: self.tv.last() or self.osd("No other channel was watched yet"),
+            "tv_guide": self.tv.show_guide, "live": self.go_live,
+            "what_said": self.what_said, "find_said": self.find_said,
             "speed_down": lambda: self._speed_step(-1), "speed_up": lambda: self._speed_step(1),
             "speed_normal": lambda: self.speed.setCurrentIndex(pc.SPEEDS.index(1.0)),
             "snapshot": self.snapshot, "record": self.toggle_record, "panel": self._panel_key,
             "open_files": self._open_files, "open_network": self._open_network,
             "ab_loop": self.ab_loop, "bookmark_add": self.add_bookmark,
+            "chapter_next": lambda: self.jump_chapter(1), "chapter_prev": lambda: self.jump_chapter(-1),
             "bookmark_next": lambda: self.jump_bookmark(1), "bookmark_prev": lambda: self.jump_bookmark(-1),
         }
         fn = acts.get(action)
@@ -2402,6 +2778,7 @@ class PlayerPage(QWidget):
             ui(run)
             done.wait(4)
             return
+        self.home.let_go(paths)                                     # (Phase 145b: it takes pictures of the films)
         cur = os.path.normcase(os.path.abspath(self.current)) if self.current and "://" not in self.current else ""
         if not cur:
             return
@@ -2411,10 +2788,13 @@ class PlayerPage(QWidget):
                 if self.recording:
                     self.toggle_record()
                 self.engine.stop()
+                self.peek.let_go()
                 end = time.monotonic() + 1.5
                 while time.monotonic() < end and not self.engine.state()["idle"]:
                     time.sleep(0.03)
+                _until_free(cur)
                 self.current = ""
+                self._new_film(remembered=False)
                 self.now.setText("The file was deleted")
                 break
         for i in range(self.playlist.count() - 1, -1, -1):        # deleted files leave the playlist
@@ -2427,6 +2807,8 @@ class PlayerPage(QWidget):
                 self.playlist.takeItem(i)
 
     def _leave_views(self):
+        if self._next_cancel():                        # (Phase 145b: first the countdown to the next episode)
+            return
         if self.fullscreen:
             self.toggle_fullscreen()
         elif self.pip:                                 # Esc in picture-in-picture: back to the normal Player
@@ -2444,6 +2826,8 @@ class PlayerPage(QWidget):
 
     def _jump(self, secs):
         self._seek_rel(secs)
+        if self._live_now is not None:
+            return self.osd("⏩" if secs > 0 else "⏪")
         st = self.engine.state()
         pos = max(0.0, min(st["dur"] or 1e9, st["pos"] + secs))
         n = f"{abs(secs) // 60} min" if abs(secs) >= 60 and abs(secs) % 60 == 0 else f"{abs(secs)} s"
@@ -2459,7 +2843,8 @@ class PlayerPage(QWidget):
         if not subs:
             self.osd("No subtitles in this video (Open → Subtitle file… or Tools → Find subtitles online)")
             return
-        cur = next((i for i, t in enumerate(subs) if t.get("selected")), None)
+        on = self.engine.track_id("sub") if self.engine.full else None
+        cur = next((i for i, t in enumerate(subs) if (t.get("id") == on if on is not None else t.get("selected"))), None)
         nxt = 0 if cur is None else cur + 1
         if nxt >= len(subs):
             self.engine.set_track("sub", None)
@@ -2467,7 +2852,7 @@ class PlayerPage(QWidget):
         else:
             self.engine.set_track("sub", subs[nxt].get("id"))
             self.osd(f"Subtitles: {self._track_label(subs[nxt])}")
-        QTimer.singleShot(200, self._refresh_tracks)
+        QTimer.singleShot(200, self._tracks_chosen)
 
     def cycle_audio(self):
         """B: next audio track (round and round)."""
@@ -2479,7 +2864,7 @@ class PlayerPage(QWidget):
         t = auds[(cur + 1) % len(auds)]
         self.engine.set_track("audio", t.get("id"))
         self.osd(f"Audio: {self._track_label(t)}" + ("" if len(auds) > 1 else "  (only one track)"))
-        QTimer.singleShot(200, self._refresh_tracks)
+        QTimer.singleShot(200, self._tracks_chosen)
 
     def _channel(self, d):
         if self.tv.playing_channel() is not None:
@@ -2539,15 +2924,17 @@ class PlayerPage(QWidget):
                       lambda e: self.now.setText(f"Couldn't connect: {e}"))
 
     def _tv_stream(self) -> str:
-        return self.current if self.tv.playing_channel() is not None and self.current.startswith("http") else ""
+        return self.current if (self.tv.playing_channel() is not None or self._item is not None) and self.current.startswith("http") else ""
 
     def _cast_current(self):
         url = self._tv_stream()
         if url:                                 # a TV channel: the TV fetches the stream itself
-            ch = self.tv.playing_channel()
+            ch = self.tv.playing_channel() or self._item
             if re.search(r"/live/[^/]+/[^/]+/\d+\.ts$", url):
                 url = url[:-3] + ".m3u8"          # Xtream: TVs play the HLS version, not raw MPEG-TS
             ctype = "application/x-mpegURL" if ".m3u8" in url.lower() else "video/mp2t"
+            if self._item is not None and self._item.kind != "archive":          # (Phase 145b: a film of the provider)
+                ctype = "video/x-matroska" if url.lower().endswith(".mkv") else "video/mp4"
             name = getattr(getattr(self.cast.cast, "cast_info", None), "friendly_name", "TV")
             self.engine.pause()
             run_in_thread(lambda: self.cast.play(url, ctype, ch.name, None),
@@ -2679,12 +3066,14 @@ class PlayerPage(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        if self.made:
+            self._show_stage()
         if not self._filtering:
             theme.install_app_filter(self, (QEvent.KeyPress, QEvent.ShortcutOverride, QEvent.MouseButtonDblClick,
                                                  QEvent.Wheel))
             self._filtering = True
         if isinstance(self.engine, MpvEngine) and self.engine.p is None and not self.engine.closed:
-            QTimer.singleShot(0, self._start_engine)
+            QTimer.singleShot(0, self._start_engine)         # (Phase 145b: in a thread)
         if isinstance(self.engine, MpvEngine):              # Phase 99: no ghost of the page shown before
             QTimer.singleShot(0, self.engine.repaint_surface)
             QTimer.singleShot(120, self.engine.repaint_surface)   # (and once more after the window settled)
@@ -2696,27 +3085,63 @@ class PlayerPage(QWidget):
             self._filtering = False
 
     def _start_engine(self):
-        try:
-            self.engine.ensure()
-            self.engine_label.setText(f"Engine: mpv {self.engine.version}")
-        except Exception as e:  # noqa: BLE001
-            self.now.setText(f"Player engine failed to start: {e}")
+        if self.engine.closed:
+            return
+        self.engine.start()
+
+    def engine_started(self) -> None:
+        """Connected once: says the version, or why there is no engine."""
+        if not isinstance(self.engine, MpvEngine):
+            return
+
+        def told():
+            if self.engine.p is not None:
+                self.engine_label.setText(f"Engine: mpv {self.engine.version}")
+                self.engine_a.setText(self.engine_label.text())
+            elif self.engine._made[1] is not None:
+                self.now.setText(f"Player engine failed to start: {self.engine._made[1]}")
+        self.engine.started.connect(told)
 
     # ================================================================ drag & drop, shutdown
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
 
+    not_here = Signal(list, str)              # 30 Dec 2026: dropped files that can't be played
+
     def dropEvent(self, e):
-        self.add([u.toLocalFile() if u.isLocalFile() else u.toString() for u in e.mimeData().urls()])
+        files = drops.files_in(e.mimeData())
+        if files:
+            self.take_drop(files)
+        else:
+            self.add([u.toLocalFile() if u.isLocalFile() else u.toString() for u in e.mimeData().urls()])
+
+    def take_drop(self, files: list[str]) -> None:
+        """30 Dec 2026: a subtitle file belongs to the film that is on (before: it was "played" and the film was gone); films and
+        songs play; a book or a photo is only named."""
+        subs = [f for f in files if drops.ext_of(f) in pc.SUB_EXTS]
+        films = [f for f in files if f not in subs and drops.usable(f, "player")]
+        rest = [f for f in files if f not in subs and f not in films]
+        if films:
+            self.add(films)
+        if subs and (films or self.current):
+            QTimer.singleShot(1200 if films else 0, lambda: self._add_sub_file(subs[0]))    # (a film just put on is loading)
+        elif subs:
+            rest = subs + rest
+        if rest:
+            self.not_here.emit(rest, "player")
 
     def shutdown(self):
         self.timer.stop()
         self._remember_now()
+        self._close_film_parts()
         self.memory.save()
         if self.recording:
             self.toggle_record()
         self.fs_bar.hide()
+        self.peek.stop()
+        for b in self._bars:
+            b.close_all()
         self.tv.shutdown()
         theme.remove_app_filter(self)
         if self.cast.cast:

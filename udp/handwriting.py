@@ -158,6 +158,20 @@ def _rect(pts) -> tuple:
     return float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))
 
 
+def _along(pts, box) -> tuple[float, float]:
+    """Where a word's upright box begins and ends along its (maybe slanted) line, as fractions of the line's length."""
+    (ax, ay), (bx, by) = ((float(pts[i][0] + pts[3 - i][0]) / 2, float(pts[i][1] + pts[3 - i][1]) / 2) for i in (0, 1))
+    dx, dy = bx - ax, by - ay
+    n = dx * dx + dy * dy or 1.0
+    if abs(dy) > abs(dx):                                   # (a standing line)
+        x = (box[0] + box[2]) / 2
+        t = sorted(((x - ax) * dx + (y - ay) * dy) / n for y in (box[1], box[3]))
+    else:
+        y = (box[1] + box[3]) / 2
+        t = sorted(((x - ax) * dx + (y - ay) * dy) / n for x in (box[0], box[2]))
+    return max(0.0, t[0]), min(1.0, t[1])
+
+
 def _prepare(img):
     """Only a faint or greyish scan is evened out (measured: on clear scans clean-up didn't help)."""
     import cv2
@@ -171,11 +185,13 @@ def _prepare(img):
 
 
 def _run(img, raw: list | None = None) -> list[Line]:
-    from .ppocr import REREAD_BELOW, box_part, is_long, reread
+    from .ppocr import REREAD_BELOW, box_part, is_long, missing_spaces, reread
     eng = _get_engine()
     # the engine's own "is this line upside down?" guess turned good lines over in tests – off;
     # whole pages that are turned are handled below
-    r = eng(img, use_cls=False, return_word_box=True)
+    # (Phase 143: the engine keeps the last call's switches – after a line was read again on its own, a whole page was
+    # no longer searched for text)
+    r = eng(img, use_det=True, use_rec=True, use_cls=False, return_word_box=True)
     if not r or r.txts is None:
         return []
     lines = []
@@ -195,6 +211,12 @@ def _run(img, raw: list | None = None) -> list[Line]:
             if better is not None:
                 text, score, toks = better
                 words = [Word(t, float(s), box_part(box, f0, f1)) for t, s, f0, f1 in toks] or words
+        # Phase 132: a space the engine left out, but the picture shows
+        more = missing_spaces(img, box, text, [(w.text, *_along(box, w.box)) for w in words])
+        if more:
+            words = [words[n] if t == words[n].text else Word(t, words[n].score, box_part(box, f0, f1))
+                     for n, t, f0, f1 in more]
+            text = " ".join(w.text for w in words)
         low = min([w.score for w in words] + [float(score)])
         lines.append(Line(text.strip(), low, _rect(box), words))
     if raw is not None:

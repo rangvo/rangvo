@@ -120,7 +120,7 @@ RULES: tuple[_Rule, ...] = (
           "exists (a USB drive removed, a folder renamed). Choose a folder close to the top of a drive, like "
           "D:\\Downloads.",
           (FOLDER,)),
-    _Rule("out_of_memory", _r(r"memoryerror", r"out of memory", r"cannot allocate memory", r"bad_alloc",
+    _Rule("out_of_memory", _r(r"memoryerror", r"out of memory", r"(?:cannot|unable to) allocate", r"bad_alloc",
                               r"bad allocation", r"not enough memory", r"insufficient memory", r"errno 12\b",
                               r"^memory ?error$"),
           "Not enough memory",
@@ -232,6 +232,22 @@ RULES: tuple[_Rule, ...] = (
           (RETRY, ("report", "Make a report…"))),
 )
 
+# Phase 134: looked at first – the message ends with yt-dlp's own words, which the list above would take for a changed
+# website ("update yt-dlp"). Apart from RULES, whose twenty cases are tested as they are.
+FIRST: tuple[_Rule, ...] = (
+    _Rule("person_check", _r(r"wants to check that you're a person"),
+          "Your turn",
+          "The website wants to see a person: a check or a countdown on its page. Pass it in your browser and start the "
+          "download there – Rangvo takes the file over and goes on by itself (needs the Rangvo extension).",
+          (("refresh_link", "Get the file from the page…"), ("open_page", "Open the page"))),
+    _Rule("web_page", _r(r"this link opens a web page, not a file"),              # Phase 134
+          "A page, not a file",
+          "The link opens a web page. If the file is behind a button, a countdown or a check that you're a person: open "
+          "the page, do that yourself in your browser and start the download there – Rangvo takes the file over. For a "
+          "news story use “Save as article”, for all files on the page the Link Grabber.",
+          (("refresh_link", "Get the file from the page…"), ("open_page", "Open the page"))),
+)
+
 
 def _text(err) -> str:
     if isinstance(err, BaseException):
@@ -251,7 +267,7 @@ def explain(err, **ctx) -> Help | None:
     if not raw:
         return None
     low = re.sub(r"\s*\(tip:[^)]*\)", "", raw.lower())         # (the app's own tips added to a message)
-    for rule in RULES:
+    for rule in FIRST + RULES:
         if rule.pattern.search(low) and (rule.when is None or rule.when(low, ctx)):
             return Help(rule.key, rule.title, rule.text, tuple(rule.actions), raw)
     return None

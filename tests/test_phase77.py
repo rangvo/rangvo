@@ -1,6 +1,6 @@
 """Phase 77: the new name (Rangvo – shown everywhere, the internal identity kept), the first-run hardware check, crash
 reports and the report for the developer (on this PC only), the start time, the winget manifests, the licence
-notices, PRIVACY / TESTERS and the 0.9 Preview About box."""
+notices, PRIVACY / TESTERS and the Preview's About box."""
 import json
 import os
 import re
@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # ------------------------------------------------------------------ the name
 def test_the_name_is_rangvo_and_the_internal_identity_stays():
-    assert APP_NAME == "Rangvo" and OLD_NAME == "Universal Downloader Pro" and RELEASE == "0.9 Preview"
+    assert APP_NAME == "Rangvo" and OLD_NAME == "Universal Downloader Pro" and RELEASE.endswith(" Preview")
     assert APP_ID == "UniversalDownloaderPro"                           # single instance, taskbar, data folders
     assert __version__.startswith("2.")                                # (2.39.0 in Phase 77)
     iss = (ROOT / "installer" / "UniversalDownloaderPro.iss").read_text(encoding="utf-8")
@@ -191,7 +191,7 @@ def test_about_shows_the_preview_and_the_privacy_button(app, settings, tmp_path)
             box.done(0)
         QTimer.singleShot(200, look)
         win._about()
-        assert "Rangvo 0.9 Preview" in seen["text"] and f"build {__version__}" in seen["text"]
+        assert f"Rangvo {RELEASE}" in seen["text"] and f"build {__version__}" in seen["text"]
         assert "formerly" not in seen["text"] and "Universal Downloader Pro" not in seen["text"]    # (106.1)
         assert seen["buttons"][-1] == "OK"                                    # (OK on the right, the main button)
         assert {"Licences…", "Source code…", "Privacy…"} <= set(seen["buttons"])

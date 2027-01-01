@@ -21,6 +21,8 @@ from .paths import data_dir
 log = logging.getLogger(__name__)
 RUN = uuid.uuid4().hex[:12]            # this start of the app
 KEEP_DAYS = 30
+kept: set[str] = set()                 # the copies this start wrote and didn't remove (Phase 132: nothing kept = the
+#                                        autosave needn't ask the disk – every few seconds, in the window's thread)
 TOOL_NAMES = {"edit": "Edit text & pictures", "review": "Comment & mark up", "forms": "Forms",
               "reader": "Reader – highlights and notes"}                  # (Phase 92: the Reader too)
 
@@ -50,17 +52,22 @@ def save(tool: str, target: str, data: bytes, pages: int = 0) -> str:
         tmp = d / (name + ".part")
         tmp.write_bytes(blob)
         os.replace(tmp, d / name)              # (whole or not at all – a crash mid-write keeps the last copy)
+        kept.add(k)
     return k
 
 
 def remove(k: str) -> None:
+    gone = True
     for ext in (".pdf", ".json", ".pdf.part", ".json.part"):
         try:
             (folder() / f"{k}{ext}").unlink()
         except FileNotFoundError:
             pass
         except OSError as e:
+            gone = False
             log.warning("recovery: couldn't remove %s%s: %s", k, ext, e)
+    if gone:                                   # (else: the next autosave tries again)
+        kept.discard(k)
 
 
 def entries() -> list[dict]:

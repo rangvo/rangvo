@@ -357,10 +357,15 @@ def test_book_world_news_reading_view_and_stories(app, page, monkeypatch):
     assert "y.jpg" not in v.body.toHtml() and "A Critic" in v.meta.text() and "The Guardian" in v.credit.text()
     monkeypatch.setattr(bw, "news_article", lambda url, s=None: (_ for _ in ()).throw(
         article.ArticleError("This article is for the site's subscribers.")))
+    # (30 Dec 2026, corrected: before, the window said "couldn't be shown, use Open original" – a second click for the
+    # user. Now the article's own website opens in the browser by itself, and the empty window is closed.)
+    from udp.gui import library_world as lw
+    opened = []
+    monkeypatch.setattr(lw.QDesktopServices, "openUrl", lambda u: opened.append(u.toString()) or True)
+    link = card.items[0].link
     card.open_news(card.items[0])
-    v2 = shown[-1]
-    assert wait_for(lambda: "subscribers" in v2.body.toPlainText(), app)
-    assert "Open original" in v2.body.toPlainText()
+    assert wait_for(lambda: opened == [link], app)
+    assert "opened in your browser" in card.status.text()
     monkeypatch.setattr(bw, "stories", lambda books, s=None: [bw.Story("b", "Pride and Prejudice",
                                                                        "Pride and Prejudice", "A novel of manners.",
                                                                        "https://en.wikipedia.org/wiki/P")])

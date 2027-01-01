@@ -23,6 +23,8 @@ from . import theme
 METER_LO, METER_HI = -60.0, 6.0
 
 
+NO_MIC = "No microphone was found – plug one in, it is seen at once."
+
 # ====================================================================== meters
 class Meter(QWidget):
     """A level meter: one bar per side (dBFS), green / yellow / red, with a peak that holds for a moment."""
@@ -858,16 +860,11 @@ class VoiceOverDialog(QDialog):
                              "headphones – otherwise the microphone hears the speakers too.", wordWrap=True))
         f = QFormLayout()
         self.dev = QComboBox()
-        try:
-            from PySide6.QtMultimedia import QMediaDevices
-            devs = QMediaDevices.audioInputs()
-            default = QMediaDevices.defaultAudioInput()
-        except Exception:  # noqa: BLE001
-            devs, default = [], None
-        for d in devs:
-            self.dev.addItem(d.description(), d)
-            if default is not None and d.id() == default.id():
-                self.dev.setCurrentIndex(self.dev.count() - 1)
+        self._mics()
+        from . import sound_out
+        out = sound_out.follow()
+        if out is not None:                                    # (30 Dec 2026: one plugged in now is in the list at once)
+            out.mics.connect(self._mics)
         self.track = QComboBox()
         for t in editor.project.tracks_of("audio"):
             self.track.addItem(t.name, t.id)
@@ -889,13 +886,13 @@ class VoiceOverDialog(QDialog):
         row.addWidget(self.meter)
         row.addWidget(self.time_l, 1)
         lay.addLayout(row)
-        self.status = QLabel("" if devs else "No microphone was found – plug one in and open this again.",
+        self.status = QLabel("" if self.dev.count() else NO_MIC,
                              wordWrap=True, objectName="hint")
         lay.addWidget(self.status)
         bb = QDialogButtonBox()
         self.rec_b = bb.addButton("● Record", QDialogButtonBox.ActionRole)
         self.rec_b.setObjectName("primary")
-        self.rec_b.setEnabled(bool(devs))
+        self.rec_b.setEnabled(bool(self.dev.count()))
         self.rec_b.clicked.connect(self.toggle)
         close = bb.addButton("Close", QDialogButtonBox.RejectRole)
         close.clicked.connect(self.reject)
@@ -932,6 +929,29 @@ class VoiceOverDialog(QDialog):
             return
         self._counter.stop()
         self.begin()
+
+    def _mics(self) -> None:
+        """The microphones there are now; the chosen one stays chosen, a first one is chosen by itself."""
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+            devs = QMediaDevices.audioInputs()
+            default = QMediaDevices.defaultAudioInput()
+        except Exception:  # noqa: BLE001
+            devs, default = [], None
+        old = self.dev.currentData()
+        want = [d.id() for d in (old, default) if d is not None]
+        self.dev.clear()
+        for d in devs:
+            self.dev.addItem(d.description(), d)
+        for w in want:
+            k = next((i for i, d in enumerate(devs) if d.id() == w), None)
+            if k is not None:
+                self.dev.setCurrentIndex(k)
+                break
+        if hasattr(self, "rec_b") and self.writer is None:
+            self.rec_b.setEnabled(bool(devs))
+            if (self.status.text() == NO_MIC) != (not devs):
+                self.status.setText("" if devs else NO_MIC)
 
     def begin(self, device=None):
         """Start recording (device: a QAudioDevice – default the chosen one)."""

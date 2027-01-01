@@ -9,6 +9,7 @@ Office files by Microsoft Office or the free LibreOffice.
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import tempfile
 
 import pymupdf as fitz
 
+from .pdf_edit import TEXT_ONLY
 from .pdf_tools import PdfError, open_pdf, parse_ranges, save
 
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -25,26 +27,48 @@ NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 # ============================================================ PDF -> Office
 def pdf_to_docx(path: str, out: str, pages: str = "", password: str = "", languages: list[str] | None = None,
-                progress=None, read_scans: bool = True) -> str:
+                progress=None, read_scans: bool = True, layout: str = "auto") -> str:
     """Editable Word document (text flows in paragraphs, tables stay tables, pictures kept).
     Phase 96 (the owner: a scan "exported to Word … only one single non editable image"): scanned pages – also
     searchable ones, whose text is invisible behind the picture – are read into real paragraphs, lists and
     headings (ocr.ocr_to_docx) instead of becoming one picture each.
     Phase 101 (the owner: "Run OCR automatically on scanned pages"): page by page – a PDF that mixes typed and
     scanned pages has its typed runs converted and its scanned runs read, joined in order (docx_join);
-    `read_scans=False` converts every page as it is. `progress(fraction, "page 3 of 17")`."""
+    `read_scans=False` converts every page as it is. `progress(fraction, "page 3 of 17")`.
+    Phase 133 (the owner: pages with a background picture and a table or columns "are getting overlapped"): `layout` –
+    "exact" (every page looks like the PDF, its text in text boxes), "flow" (text that moves on as you type) or "auto":
+    exact for the pages the flowing way can't do, page by page (docx_layout.way); the others exactly as before."""
+    from . import docx_layout
     from .ocr import tell
     from .scan_edit import is_scanned_page
+    if layout not in docx_layout.MODES:
+        raise ValueError(f"layout {layout!r}")
+    from .ocr import _as_pdf, _cleanup
+    path, made = _as_pdf(path)                                   # (a photo or a scan saved as a picture)
+    if made:
+        try:
+            return pdf_to_docx(path, out, pages, password, languages, progress, read_scans, layout)
+        finally:
+            _cleanup(made)
     doc = open_pdf(path, password, need="copy")
     sel = parse_ranges(pages, doc.page_count)
     scanned = {i for i in sel if is_scanned_page(doc, i)} if read_scans else set()
     has_text = any(doc[i].get_text().strip() for i in sel[:20])
+    ways = {}
+    for i in sel:
+        try:
+            ways[i] = docx_layout.way(doc, i, i in scanned, layout)
+        except Exception:  # noqa: BLE001 – a page that can't be judged goes the way it always went
+            logging.getLogger(__name__).exception("page %d: which way to Word", i + 1)
+            ways[i] = ""
     doc.close()
 
     def langs():
         from . import config
         return languages or list(getattr(config.load(), "ocr_languages", None) or ["eng"])
 
+    if any(ways.values()):
+        return _by_layout(path, out, sel, scanned, ways, password, langs(), progress)
     if sel and len(scanned) * 2 > len(sel):                     # (mostly scans: the whole PDF read, as before)
         from . import ocr
         return ocr.ocr_to_docx(path, out, langs(), pages=pages, password=password, progress=progress)
@@ -81,6 +105,96 @@ def pdf_to_docx(path: str, out: str, pages: str = "", password: str = "", langua
         raise PdfError("The pages are scanned pictures without text, so Word would only get pictures. "
                        "Use OCR → “Editable Word” instead.")
     return out
+
+
+def _by_layout(path: str, out: str, sel: list[int], scanned: set, ways: dict, password: str, langs: list[str],
+               progress=None) -> str:
+    """Phase 133: the pages of `ways` through docx_layout, the others as before, joined in order. A page that turns out not
+    to suit the new way (nothing readable on it, no order to flow in) goes the old way too."""
+    from . import docx_join, docx_layout, ocr
+    n = len(sel)
+
+    def step(done, many=1):
+        def tell(frac, label=""):
+            page = done + min(many, max(1, int(frac * many + 0.999)))
+            ocr.tell(progress, (done + min(1.0, frac) * many) / n, f"page {page} of {n}")
+        return tell
+
+    def written(writer, i, tell) -> bool:
+        try:
+            if i in scanned:
+                sheet = docx_layout.scan_sheet(doc, i, langs, lambda f, _label="": tell(0.95 * f))
+            else:
+                sheet = docx_layout.typed_sheet(doc, i)
+            if sheet is None:
+                return False
+            if ways[i] == "flow":
+                return writer.flow(sheet)
+            writer.exact(sheet)
+            return True
+        except InterruptedError:
+            raise
+        except Exception:  # noqa: BLE001 – the page still comes out, as it did before
+            logging.getLogger(__name__).exception("page %d: laid out for Word", i + 1)
+            return False
+
+    tmpdir = tempfile.mkdtemp(prefix="udp-word-")
+    doc = open_pdf(path, password, need="copy")
+    try:
+        runs: list = []                                          # [writer, or "scan" / "typed" with its pages]
+        for k, i in enumerate(sel):
+            kind = "scan" if i in scanned else "typed"
+            if ways[i]:
+                new = not (runs and isinstance(runs[-1][0], docx_layout.Writer))
+                writer = docx_layout.Writer() if new else runs[-1][0]
+                if written(writer, i, step(k)):
+                    if new:
+                        runs.append([writer, []])
+                    step(k)(1.0)
+                    continue
+            if runs and runs[-1][0] == kind:
+                runs[-1][1].append((k, i))
+            else:
+                runs.append([kind, [(k, i)]])
+        parts = []
+        for m, (what, nums) in enumerate(runs):
+            part = os.path.join(tmpdir, f"part{m:03d}.docx")
+            if isinstance(what, docx_layout.Writer):
+                what.save(part)
+            elif what == "scan":
+                ocr.ocr_to_docx(path, part, langs, pages=",".join(str(i + 1) for _k, i in nums), password=password)
+            else:
+                _pdf2docx(path, part, [i for _k, i in nums], password)
+            parts.append(part)
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        docx_join.join(parts, out, sections=True)
+        ocr.tell(progress, 1.0, f"page {n} of {n}")
+    finally:
+        doc.close()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return out
+
+
+def scan_to_docx(path: str, out: str, languages: list[str] | None = None, pages: str = "", password: str = "",
+                 engine: str = "auto", progress=None) -> str:
+    """OCR's "Editable Word". Phase 133: a scan with a border, an emblem or stamps keeps them (docx_layout) – unless a reader
+    was chosen by hand; every other file goes to ocr.ocr_to_docx, as before."""
+    from . import docx_layout, ocr
+    from .scan_edit import is_scanned_page
+    if engine == "auto":
+        pdf, made = ocr._as_pdf(path)
+        try:
+            doc = open_pdf(pdf, password, need="copy")
+            try:
+                sel = parse_ranges(pages, doc.page_count)
+                fancy = any(is_scanned_page(doc, i) and docx_layout.decorated(doc, i) for i in sel)
+            finally:
+                doc.close()
+            if fancy:
+                return pdf_to_docx(pdf, out, pages, password, languages, progress)
+        finally:
+            ocr._cleanup(made)
+    return ocr.ocr_to_docx(path, out, languages, pages=pages, password=password, engine=engine, progress=progress)
 
 
 def _pdf2docx(path: str, out: str, sel: list[int], password: str, progress=None) -> str:
@@ -245,7 +359,7 @@ def pdf_to_pptx(path: str, out: str, editable: bool = True, pages: str = "", pas
         slide = prs.slides.add_slide(blank)
         if editable:
             spans = []
-            for b in page.get_text("dict")["blocks"]:
+            for b in page.get_text("dict", flags=TEXT_ONLY)["blocks"]:
                 for line in b.get("lines", []):
                     if abs(line["dir"][1]) > 0.01 and not page.rotation:   # sideways text stays in the picture
                         continue

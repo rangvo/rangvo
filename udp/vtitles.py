@@ -31,13 +31,13 @@ SHAPES = {"rect": "Rectangle", "rounded": "Rounded box", "ellipse": "Circle / el
 TITLE = {"text": "Your title", "text2": "", "layout": "title", "font": "", "size": 0.09, "bold": True,
          "italic": False, "color": "#ffffff", "outline": 0.0, "outline_color": "#000000", "shadow": True,
          "shadow_color": "#000000", "box": False, "box_color": "#000000", "box_opacity": 0.6, "accent": "#4f8cff",
-         "align": "center", "anchor": "cc", "margin": 0.07, "in": "fade", "in_dur": 0.5, "out": "fade",
+         "align": "center", "anchor": "cc", "margin": 0.07, "safe": 0, "in": "fade", "in_dur": 0.5, "out": "fade",
          "out_dur": 0.5, "word_style": "none", "hl_color": "#ffd400", "words": []}
 SHAPE = {"shape": "rounded", "w": 0.4, "h": 0.22, "fill": "#4f8cff", "fill_opacity": 1.0, "stroke": "#ffffff",
          "stroke_w": 0.0, "radius": 0.2, "in": "none", "in_dur": 0.4, "out": "none", "out_dur": 0.4}
 COLOR = {"color": "#1e2a44", "color2": "", "angle": 90.0, "in": "none", "in_dur": 0.5, "out": "none",
          "out_dur": 0.5}
-DEFAULTS = {"title": TITLE, "shape": SHAPE, "color": COLOR}
+DEFAULTS = {"title": TITLE, "shape": SHAPE, "color": COLOR, "adjust": {}}   # (adjust: Phase 137 – nothing of its own)
 
 # ready-made looks offered in the editor's Titles list: (key, label, kind, look)
 PRESETS = [
@@ -58,6 +58,7 @@ PRESETS = [
     ("line", "Line", "shape", {"shape": "line", "w": 0.5, "h": 0.0, "stroke": "#ffffff", "stroke_w": 0.008}),
     ("arrow", "Arrow", "shape", {"shape": "arrow", "w": 0.3, "h": 0.12, "fill": "#f1c40f"}),
     ("matte", "Colour matte", "color", {}),
+    ("adjust", "Adjustment clip", "adjust", {}),
     ("gradient", "Gradient background", "color", {"color": "#3a1c71", "color2": "#ffaf7b", "angle": 135.0}),
 ]
 
@@ -152,6 +153,8 @@ def render(kind: str, gen: dict, width: int, height: int, t: float = 0.0, dur: f
     width, height = max(2, int(width)), max(2, int(height))
     img = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
     img.fill(Qt.transparent)
+    if kind == "adjust":                                    # (the compositor works on what is under it)
+        return img
     g = look(kind, gen)
     a, b = _phase(g, t, dur)
     p = QPainter(img)
@@ -297,6 +300,9 @@ def _paint_title(p: QPainter, g: dict, w: int, h: int, reveal: float, t: float =
     anchor = g.get("anchor", "cc") if g.get("anchor") in ANCHORS else "cc"
     x = {"l": margin * w, "c": (w - full_w) / 2, "r": w - margin * w - full_w}[anchor[1]]
     y = {"t": margin * h, "c": (h - full_h) / 2, "b": h - margin * h - full_h}[anchor[0]]
+    if g.get("safe") and h > 1.5 * w:                     # 30 Dec 2026: captions stay clear of the apps' buttons and words
+        from .vcaptions import SAFE
+        y = max(SAFE["top"] * h, min(y, (1 - SAFE["bottom"]) * h - full_h))
     if g.get("box") or lower:
         p.setPen(Qt.NoPen)
         p.setBrush(_colour(g.get("box_color"), float(g.get("box_opacity", 0.6))))

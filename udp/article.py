@@ -322,7 +322,9 @@ def fetch(url: str, settings, item=None) -> Article:
     try:
         final, html, status = fetch_page(url, settings, item, limit=8_000_000)
     except Exception as e:  # noqa: BLE001
-        raise ArticleError(f"The page couldn't be opened: {e}") from None
+        err = ArticleError(f"The page couldn't be opened: {e}")
+        err.no_answer = True                       # 30 Dec 2026: (no connection, or the site is down – not a page without text)
+        raise err from None
     if is_bot_wall(html, status):
         raise ArticleError(BOT_WALL_MESSAGE)
     if status >= 400:

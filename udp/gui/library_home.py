@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+from collections import OrderedDict
 
 from PySide6.QtCore import (QDate, QEasingCurve, QEvent, QLocale, QObject, QPointF, QPropertyAnimation, QRectF, QSize,
                             Qt, Signal)
@@ -70,9 +71,30 @@ def placeholder_cover(title: str, author: str, w: int, h: int) -> QPixmap:
     return pm
 
 
+_COVERS: OrderedDict = OrderedDict()
+COVERS_KEPT = 400                      # (about 30 MB of small covers)
+
+
+def _cover_key(path: str, w: int, h: int, radius: float) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return path, st.st_mtime_ns, st.st_size, w, h, radius
+
+
+def cover_kept(path: str, w: int, h: int, radius: float = 6) -> QPixmap | None:
+    """The scaled cover, if it was made before."""
+    return _COVERS.get(_cover_key(path, w, h, radius))
+
+
 def cover_pixmap(book: Book, cover_file, w: int, h: int, radius: float = 6) -> QPixmap:
     """The book's cover scaled into w×h with rounded corners (or a placeholder)."""
     path = cover_file(book) if cover_file else ""
+    key = _cover_key(path, w, h, radius) if path else None
+    if key is not None and key in _COVERS:                 # (Phase 143: read and scaled once, not at every look at the Library)
+        _COVERS.move_to_end(key)
+        return _COVERS[key]
     src = QPixmap(path) if path else QPixmap()
     if src.isNull():
         return placeholder_cover(book.title, book.author, w, h)
@@ -86,6 +108,10 @@ def cover_pixmap(book: Book, cover_file, w: int, h: int, radius: float = 6) -> Q
     p.setClipPath(clip)
     p.drawPixmap((w - src.width()) // 2, (h - src.height()) // 2, src)
     p.end()
+    if key is not None:
+        _COVERS[key] = out
+        while len(_COVERS) > COVERS_KEPT:
+            _COVERS.popitem(last=False)
     return out
 
 
@@ -305,7 +331,7 @@ class WeekStrip(QWidget):
             f.setPointSizeF(12)
             f.setBold(d == today)
             p.setFont(f)
-            p.setPen(QColor("white") if d == self.selected else
+            p.setPen(QColor(theme.ON_ACCENT) if d == self.selected else
                      QColor(theme.DISABLED if future else theme.TEXT))
             p.drawText(circle, Qt.AlignCenter, str(d.day))
             if secs >= READ_DAY_MIN_S:
@@ -1061,8 +1087,9 @@ class HomeView(QWidget):
         tl = QGridLayout(t)
         tl.setContentsMargins(14, 10, 14, 10)
         big = QLabel(objectName="statBig")
-        sub = QLabel(objectName="hint")
-        ic = QLabel()
+        sub = QLabel(objectName="hint", wordWrap=True)      # (27 Dec: "read today to start a streak" made the page
+        ic = QLabel()                                       # 30 px too wide for a 1366 screen on Windows)
+        sub.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         theme.icon_pixmap(ic, icon, theme.ACCENT, size=20)
         tl.addWidget(big, 0, 0)
         tl.addWidget(ic, 0, 1, Qt.AlignRight | Qt.AlignTop)
@@ -1244,8 +1271,7 @@ class HomeView(QWidget):
         self.row.itemActivated.connect(self._row_clicked)
         self.row_arrows = RowArrows(self.row)
         lay.addWidget(self.row)
-        self.row_empty = QLabel("Nothing yet – add books with Add books… / Add folder…, or download some: finished "
-                                "e-books and PDFs land here automatically.", objectName="hint", wordWrap=True)
+        self.row_empty = QLabel("No books yet – finished e-books and PDFs land here by themselves.", objectName="hint", wordWrap=True)
         lay.addWidget(self.row_empty)
         lay.addStretch(1)
         return c

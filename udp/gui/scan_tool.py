@@ -177,7 +177,7 @@ class PageCanvas(QWidget):
 
     def paintEvent(self, _e):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(theme.PANEL_2))
+        p.fillRect(self.rect(), QColor(theme.MEDIA_BG))
         r = self._rect()
         if r.isNull():
             p.setPen(QColor(theme.MUTED))
@@ -224,7 +224,7 @@ class PageCanvas(QWidget):
         poly.closeSubpath()
         p.setRenderHint(QPainter.Antialiasing)
         p.fillPath(shade.subtracted(poly), QColor(0, 0, 0, 110))   # outside the cut: dimmed
-        p.setPen(QPen(QColor(theme.ACCENT), 2))
+        p.setPen(QPen(QColor(theme.MARK), 2))
         p.setBrush(Qt.NoBrush)
         p.drawPath(poly)
         p.setPen(QPen(QColor(255, 255, 255, 140), 1, Qt.DashLine))    # thirds, like a photo editor's crop
@@ -235,7 +235,7 @@ class PageCanvas(QWidget):
             a = pts[0] + (pts[3] - pts[0]) * t
             b = pts[1] + (pts[2] - pts[1]) * t
             p.drawLine(a, b)
-        p.setPen(QPen(QColor(theme.ACCENT), 2))
+        p.setPen(QPen(QColor(theme.MARK), 2))
         p.setBrush(QColor(255, 255, 255))
         for q in pts:
             p.drawEllipse(q, self.HANDLE, self.HANDLE)
@@ -421,7 +421,7 @@ class ScanTool(Tool):
         self.area.setToolTip("Scan area")
         self.duplex = QCheckBox("Both sides")
         self.duplex.setToolTip("Scan both sides")
-        self.scan_b = QPushButton(theme.icon("scanner", "#ffffff"), "Scan", objectName="primary")
+        self.scan_b = QPushButton(theme.icon("scanner", "ON_ACCENT"), "Scan", objectName="primary")
         self.scan_b.clicked.connect(self.scan)
         # Phase 67: the scanner's settings are the top bar (with Help & tips); every row goes on to a second line
         # on a narrow window instead of making it wider than the screen
@@ -725,7 +725,7 @@ class ScanTool(Tool):
         self.edit_b = QPushButton(theme.icon("file-document-edit-outline"), "Edit text && pictures…")
         self.edit_b.setToolTip("Open in Edit text & pictures")
         self.edit_b.clicked.connect(self.to_edit)
-        self.save_b = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save…", objectName="primary")
+        self.save_b = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save…", objectName="primary")
         self.save_b.clicked.connect(self._save)
         bottom = flow_of((self.fmt, self.size_box, self.quality, self.ocr, self.ocr_hint, self.originals, self.lock_b),
                          right=(self.print_b, self.edit_b, self.save_b))
@@ -1899,7 +1899,7 @@ class ScanTool(Tool):
         bl.addWidget(ic)
         self.banner_l = QLabel("", wordWrap=True)
         bl.addWidget(self.banner_l, 1)
-        self.insert_b = QPushButton(theme.icon("file-plus-outline", "#ffffff"), "Insert", objectName="primary")
+        self.insert_b = QPushButton(theme.icon("file-plus-outline", "ON_ACCENT"), "Insert", objectName="primary")
         self.insert_b.clicked.connect(self._insert_now)
         cancel = QPushButton("Cancel")
         cancel.setToolTip("Cancel")

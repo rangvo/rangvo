@@ -37,7 +37,8 @@ MM = 72 / 25.4
 PAPERS = {"a4": ("A4", 595.276, 841.89), "letter": ("Letter", 612.0, 792.0), "legal": ("Legal", 612.0, 1008.0),
           "a5": ("A5", 419.528, 595.276), "a3": ("A3", 841.89, 1190.551), "tabloid": ("Tabloid", 792.0, 1224.0),
           # Phase 98: Indian court and office "FS" paper (the name means other sizes elsewhere – the label says)
-          "foolscap": ("Foolscap FS", 612.0, 972.0)}
+          "foolscap": ("Foolscap FS", 612.0, 972.0),
+          "a6": ("A6", 297.638, 419.528), "b5": ("B5", 498.898, 708.661), "executive": ("Executive", 522.0, 756.0)}
 LABEL_STYLES = {"D": "1, 2, 3", "r": "i, ii, iii", "R": "I, II, III", "a": "a, b, c", "A": "A, B, C",
                 "": "No number (the prefix only)"}
 SPOTS = ("top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right")
@@ -90,6 +91,7 @@ def crop_pages(path: str, out: str, margins_mm=(0.0, 0.0, 0.0, 0.0), auto: bool 
     """Crop the chosen pages: `margins_mm` (left, top, right, bottom as seen) – or, with `auto`, to what is on the
     page plus `pad_mm` (with `same`, one box for all the chosen pages, so they stay the same size). Returns
     (file, pages cropped)."""
+    from . import page_crop
     doc = open_pdf(path, password, need="modify")
     try:
         chosen = _page_list(doc, pages)
@@ -127,6 +129,7 @@ def crop_pages(path: str, out: str, margins_mm=(0.0, 0.0, 0.0, 0.0), auto: bool 
             if r.is_empty or r.width < 10 or r.height < 10:
                 continue
             page.set_cropbox(r + (cb.x0, cb.y0, cb.x0, cb.y0))
+            page_crop.carry(doc, pno, 1.0, -r.x0, -r.y0)       # (30 Dec: editable tables and read lines go along)
             n += 1
         save(doc, out)
         return out, n
@@ -136,13 +139,12 @@ def crop_pages(path: str, out: str, margins_mm=(0.0, 0.0, 0.0, 0.0), auto: bool 
 
 def uncrop_pages(path: str, out: str, pages: str = "", password: str = "") -> tuple[str, int]:
     """Undo any crop: the pages show their whole sheet again."""
+    from . import page_crop
     doc = open_pdf(path, password, need="modify")
     try:
         chosen = _page_list(doc, pages)
         for pno in chosen:
-            page = doc[pno]
-            for key in ("CropBox", "TrimBox", "BleedBox", "ArtBox"):
-                doc.xref_set_key(page.xref, key, "null")
+            page_crop.show_whole(doc, pno)
         save(doc, out)
         return out, len(chosen)
     finally:
@@ -201,7 +203,9 @@ def resize_pages(path: str, out: str, paper: str = "a4", width_mm: float = 0.0, 
         doc.close()
 
 
-def _transform_page(doc, page, s: float, tx: float, ty: float, tw: float, th: float) -> None:
+def _transform_page(doc, page, s: float, tx: float, ty: float, tw: float, th: float, records: bool = True) -> None:
+    """records: the editable tables and read scan lines on the page move along (30 Dec 2026; page_crop does it itself)."""
+    x0, _y0, _x1, y1 = _pdf_box(doc, page)
     page.wrap_contents()
     conts = page.get_contents()
     pre = doc.get_new_xref()
@@ -232,6 +236,9 @@ def _transform_page(doc, page, s: float, tx: float, ty: float, tw: float, th: fl
             parts = re.findall(r"\[([^\[\]]*)\]", val)
             if parts:
                 doc.xref_set_key(axref, "InkList", "[" + " ".join(mapped(_nums(p)) for p in parts) + "]")
+    if records:
+        from .page_crop import carry
+        carry(doc, page.number, s, x0 * s + tx, th - (y1 * s + ty), fitz.Matrix(s, 0, 0, s, tx, ty))
 
 
 # ------------------------------------------------------------------ page labels

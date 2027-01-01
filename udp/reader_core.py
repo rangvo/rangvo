@@ -207,10 +207,21 @@ def toc(d: Document) -> list[tuple[int, str, int]]:
     return [(lvl, title, max(0, page - 1)) for lvl, title, page, *_ in d.doc.get_toc()]
 
 
-def search(d: Document, text: str, max_hits: int = 500) -> list[tuple[int, pymupdf.Rect]]:
+MAX_HITS = 500
+
+
+def search_page(d: Document, index: int, text: str) -> list[pymupdf.Rect]:
+    """Where the words stand on one page (Phase 143: the Reader looks through a long book page by page)."""
+    try:
+        return d.doc[index].search_for(text)
+    except Exception:  # noqa: BLE001 – (one damaged page must not end the search)
+        return []
+
+
+def search(d: Document, text: str, max_hits: int = MAX_HITS) -> list[tuple[int, pymupdf.Rect]]:
     hits = []
     for i in range(d.page_count):
-        for r in d.doc[i].search_for(text):
+        for r in search_page(d, i, text):
             hits.append((i, r))
             if len(hits) >= max_hits:
                 return hits
@@ -245,9 +256,81 @@ def add_text_markup(d: Document, index: int, rect: pymupdf.Rect, kind: str = "hi
 def page_words(d: Document, index: int) -> list[tuple]:
     """Phase 91: the page's words in reading order – (x0, y0, x1, y1, word, block, line, n)."""
     try:
-        return d.doc[index].get_text("words", sort=True)
+        return in_reading_order(d.doc[index].get_text("words"))
     except Exception:  # noqa: BLE001 – a page that can't be read has no words
         return []
+
+
+GUTTER = 6.0                 # points between two columns of text
+
+
+def in_reading_order(words: list[tuple]) -> list[tuple]:
+    """30 Dec 2026: line by line down the page, and a column to its end before the next one (before, marking three lines of
+    the left column marked the right column's lines too). A table is no column: its rows stay together."""
+    lines: dict = {}
+    for w in words:
+        lines.setdefault((w[5], w[6]), []).append(w)
+    boxes = []
+    for ws in lines.values():
+        ws.sort(key=lambda w: w[0])
+        boxes.append((min(w[0] for w in ws), min(w[1] for w in ws), max(w[2] for w in ws), max(w[3] for w in ws), ws))
+    boxes.sort(key=lambda b: ((b[1] + b[3]) / 2, b[0]))
+    rows: list[list] = []
+    for b in boxes:                                              # (what stands side by side is one row)
+        mid = (b[1] + b[3]) / 2
+        if rows and rows[-1][0][1] <= mid <= rows[-1][0][3] and not any(b[0] < o[2] and o[0] < b[2] for o in rows[-1]):
+            rows[-1].append(b)
+        else:
+            rows.append([b])
+
+    def spans(have: list, row: list) -> list:
+        out: list = []
+        for x0, x1 in sorted([*have, *((b[0], b[2]) for b in row)]):
+            if out and x0 - out[-1][1] < GUTTER:
+                out[-1] = (out[-1][0], max(out[-1][1], x1))
+            else:
+                out.append((x0, x1))
+        return out
+
+    def columns(part: list, cols: list) -> list | None:
+        """The lines of each column – None when it is something else (a table, a list with numbers beside it)."""
+        got = [[b for row in part for b in row if c[0] <= b[0] <= c[1]] for c in cols]
+        if all(len(g) >= 3 and c[1] - c[0] >= 90 and sum(len(b[4]) for b in g) / len(g) >= 3 for g, c in zip(got, cols)):
+            return got
+        return None
+    out: list = []
+    i = 0
+    while i < len(rows):
+        have, best = [], None
+        for j in range(i, len(rows)):
+            if j > i:                                            # (a wide empty stripe: what comes below is something else)
+                above, here = max(b[3] for b in rows[j - 1]), min(b[1] for b in rows[j])
+                if here - above > 2.5 * (rows[j][0][3] - rows[j][0][1]):
+                    break
+            have = spans(have, rows[j])
+            if len(have) >= 2:
+                best = (j, have)
+            elif best is not None or j - i >= 2:
+                break
+        got = columns(rows[i:best[0] + 1], best[1]) if best else None
+        if got is None:
+            out += [w for b in sorted(rows[i]) for w in b[4]]
+            i += 1
+        else:
+            out += [w for col in got for b in col for w in b[4]]
+            i = best[0] + 1
+    return out
+
+
+def words_between(words: list[tuple], a: tuple[float, float], b: tuple[float, float], near: float = 24.0) -> list[tuple]:
+    """The words a drag from a to b marks (30 Dec 2026): along the lines, as in every reader – and none when the drag
+    is away from any text. A click marks the word under it."""
+    if abs(a[0] - b[0]) + abs(a[1] - b[1]) < 3:
+        return [w for w in words if w[0] - 1 <= a[0] <= w[2] + 1 and w[1] - 1 <= a[1] <= w[3] + 1][:1]
+    box = (min(a[0], b[0]) - near, min(a[1], b[1]) - near, max(a[0], b[0]) + near, max(a[1], b[1]) + near)
+    if not any(w[0] < box[2] and w[2] > box[0] and w[1] < box[3] and w[3] > box[1] for w in words):
+        return []
+    return select_words(words, a, b)
 
 
 def select_words(words: list[tuple], a: tuple[float, float], b: tuple[float, float]) -> list[tuple]:

@@ -88,9 +88,18 @@ def test_licence_notices_and_source_package(tmp_path):
     z = zipfile.ZipFile(next((tmp_path / "src").glob("*-source.zip")))
     names = z.namelist()
     assert "desktop_app/udp/article.py" in names and "desktop_app/LICENSE" in names
-    assert "desktop_app/PHASES.md" in names and "desktop_app/gallery_runner/gdl_main.py" in names
+    assert "desktop_app/gallery_runner/gdl_main.py" in names
     assert not [n for n in names if n.startswith(("keys/", "Reference/")) or n.endswith((".pem", ".key"))
                 or (n.startswith("desktop_app/tests/data/handwriting/") and not n.endswith("README.md"))]
+    # 9 Dec 2026 (his decision for the 0.9 Preview release): the source zip holds what GitHub has – never the
+    # private files or the development notes, and nothing from outside desktop_app
+    assert all(n.startswith("desktop_app/") for n in names)
+    for private in ("desktop_app/tests/private_words.txt", "desktop_app/udp/finder_personal.py",
+                    "desktop_app/PHASES.md", "desktop_app/ARCHITECTURE.md", "desktop_app/MODULES.md",
+                    "desktop_app/PROMPTS.md"):
+        assert private not in names, private
+    if (APP.parent / "publish" / "public" / "README.md").is_file():
+        assert "desktop_app/README.md" in names                        # (the public README)
 
 
 # ------------------------------------------------------------------ Scribd and "verify you are human" pages

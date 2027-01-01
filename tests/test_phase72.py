@@ -265,8 +265,9 @@ def test_the_right_click_menu(app, settings, tmp_path, monkeypatch):  # noqa: F8
     ed._menu_at(450, 350, c.mapToGlobal(c.rect().center()))              # on the picture: it gets selected
     assert isinstance(ed.sel, pe.ImageItem)
     acts = shown[-1]
-    for want in ("Crop…", "Duplicate", "Copy", "Delete", "Layer order", "Align on the page", "Flip horizontally",
-                 "Flip vertically", "Turn 90°", "Layer order/Bring to front", "Layer order/Send to back",
+    # (Phase 143, his yes of 29 Dec: the two flips and the turn share one entry, "Turn and flip")
+    for want in ("Crop…", "Duplicate", "Copy", "Delete", "Layer order", "Align on the page", "Turn and flip/Flip horizontally",
+                 "Turn and flip/Flip vertically", "Turn and flip/Turn 90°", "Layer order/Bring to front", "Layer order/Send to back",
                  "Align on the page/Left", "Align on the page/Bottom"):
         assert want in acts, want
     acts["Align on the page/Left"].trigger()
@@ -283,8 +284,8 @@ def test_the_right_click_menu(app, settings, tmp_path, monkeypatch):  # noqa: F8
     ed._end_crop()
     # a drawing: flip and layer order; the page's background: no layer order / flip
     ed._menu_at(150, 150, c.mapToGlobal(c.rect().center()))
-    assert isinstance(ed.sel, po.ShapeItem) and "Flip horizontally" in shown[-1] and "Crop…" not in shown[-1]
-    shown[-1]["Flip horizontally"].trigger()
+    assert isinstance(ed.sel, po.ShapeItem) and "Turn and flip/Flip horizontally" in shown[-1] and "Crop…" not in shown[-1]
+    shown[-1]["Turn and flip/Flip horizontally"].trigger()
     assert "Mirrored" in ed.result.msg.text()
     ed._menu_at(150, 150, c.mapToGlobal(c.rect().center()))
     shown[-1]["Layer order/Send to back"].trigger()
@@ -292,7 +293,7 @@ def test_the_right_click_menu(app, settings, tmp_path, monkeypatch):  # noqa: F8
     ed._select(next(o for o in po.objects(ed.session.doc, 0) if isinstance(o, po.ShapeItem) and
                     o.kind == "background"), apply=False)
     ed._object_menu(c.mapToGlobal(c.rect().center()))
-    assert "Layer order" not in shown[-1] and "Flip horizontally" not in shown[-1] and "Delete" in shown[-1]
+    assert "Layer order" not in shown[-1] and "Turn and flip/Flip horizontally" not in shown[-1] and "Delete" in shown[-1]
     # the "On this page" list has the same menu
     ed.obj_list.customContextMenuRequested.emit(ed.obj_list.rect().center())
     assert "Delete" in shown[-1]

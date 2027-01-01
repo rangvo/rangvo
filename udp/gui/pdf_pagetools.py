@@ -16,6 +16,7 @@ from .. import pdf_pages as pp
 from ..config import last_folder, remember_folder
 from . import theme
 from .bridge import run_in_thread
+from .live_doc import on_open
 from .pdf_page import PDF_FILTER, FileField, Tool, password_for
 
 PICTURE_FILTER = "Pictures (*.png *.jpg *.jpeg *.bmp *.webp *.gif);;All files (*)"
@@ -26,7 +27,7 @@ def _hint(text: str) -> QLabel:
 
 
 def _go(text: str, icon: str) -> QPushButton:
-    return QPushButton(theme.icon(icon, "#ffffff"), text, objectName="primary")
+    return QPushButton(theme.icon(icon, "ON_ACCENT"), text, objectName="primary")
 
 
 def _tab(form: QFormLayout, *extra) -> QWidget:
@@ -54,31 +55,84 @@ class _FileTool(Tool):
         lay.addWidget(self.file)
         self.info = QLabel("", objectName="hint")
         lay.addWidget(self.info)
+        # 30 Dec 2026: what is open in Edit is changed where it is open – one Undo there, no new file
+        self.live_c = QCheckBox("Change the open PDF, no new file")
+        self.live_c.setChecked(True)
+        self.live_c.setToolTip("One Ctrl+Z in Edit takes it back")
+        self.live_c.hide()
+        lay.addWidget(self.live_c)
+        self.show_b = QPushButton(theme.icon("file-document-edit-outline"), "Show it in Edit")
+        self.show_b.setToolTip("See the change on the open page")
+        self.show_b.clicked.connect(lambda: self.pg.show_tool("edit"))
+        self.show_b.hide()
+        self.result.row.insertWidget(1, self.show_b)
+        self.result.extras.append(self.show_b)
         tabs.setUsesScrollButtons(False)
         lay.addWidget(tabs, 1)
         lay.addWidget(self.result)
 
+    IN_PLACE = False                          # its jobs change pages (not: a copy of another kind)
+
     def open_path(self, path):
         self.file.set(path)
 
-    def _file_changed(self, p):
-        if not p:
-            self.info.setText("")
-            return
+    def look(self, fn, default=None):
+        """fn(document) – the open one as it is now, or the file's."""
+        p = self.file.path
+        s = self.open_doc(p)
+        if s is not None:
+            return fn(s.doc)
         try:
             d = fitz.open(p)
-            n = d.page_count
-            d.close()
-            self.info.setText(f"{n} page(s)")
         except Exception:  # noqa: BLE001
-            self.info.setText("")
+            return default
+        try:
+            return fn(d) if not d.needs_pass else default
+        except Exception:  # noqa: BLE001
+            return default
+        finally:
+            d.close()
+
+    def _file_changed(self, p):
+        self.live_c.setVisible(bool(p) and self.IN_PLACE and self.open_doc(p) is not None)
+        n = self.look(lambda d: d.page_count, 0) if p else 0
+        self.info.setText(f"{n} page(s)" if n else "")
+
+    def _live(self, files):
+        return self.open_doc(files[0]) if self.IN_PLACE and self.live_c.isChecked() and len(files) == 1 else None
+
+    def job(self, name, done_text, button=None, busy="Working…", determinate=False, stop=None, **kw):
+        s = self._live(kw.get("paths") or [kw.get("path") or ""])
+        if s is None:
+            super().job(name, done_text, button, busy, determinate, stop, **kw)
+            return
+        kw.pop("path", None)
+        kw.pop("out", None)
+        kw["password"] = s.password or ""
+        if button:
+            button.setEnabled(False)
+
+        def done(res):
+            if button:
+                button.setEnabled(True)
+            text = done_text(res)[0].partition(" · ")[0]
+            self.result.done(f"{text} – in the open PDF, not saved yet", [])
+            self.show_b.show()
+
+        def bad(msg):
+            if button:
+                button.setEnabled(True)
+            self.result.fail(msg)
+        self.result.busy(busy, determinate)
+        on_open(self.pg.tools["edit"], s, name, kw, done, bad, self.prog)
 
     def _need(self, need="modify") -> tuple[str, str] | None:
         p = self.file.path
         if not os.path.isfile(p):
             self.result.fail("Choose a PDF first.")
             return None
-        pw = password_for(self, p, need)
+        s = self._live([p])
+        pw = s.password or "" if s is not None else password_for(self, p, need)
         if pw is None:
             return None
         return p, pw
@@ -87,6 +141,7 @@ class _FileTool(Tool):
 # ============================================================================ crop & resize
 class PageSetupTool(_FileTool):
     key = "pagesetup"
+    IN_PLACE = True
 
     def __init__(self, page):
         super().__init__(page)
@@ -134,7 +189,7 @@ class PageSetupTool(_FileTool):
         row.addWidget(self.c_go)
         self._crop_how()
         return _tab(f, _hint("Nothing is thrown away: the crop is the page's visible area, so it can be undone here "
-                             "or in another PDF program. A new file is made next to the original."), row)
+                             "or in another PDF program."), row)
 
     def _crop_how(self, *_a):
         auto = self.c_how.currentData() == "auto"
@@ -287,14 +342,7 @@ class PageSetupTool(_FileTool):
         self.l_preview.setText("Pages will show: " + ", ".join(labs) + (" …" if n > 12 else ""))
 
     def _pages(self) -> int:
-        p = self.file.path
-        try:
-            d = fitz.open(p)
-            n = d.page_count
-            d.close()
-            return n
-        except Exception:  # noqa: BLE001
-            return 0
+        return self.look(lambda d: d.page_count, 0)
 
     def _file_changed(self, p):
         super()._file_changed(p)
@@ -302,12 +350,7 @@ class PageSetupTool(_FileTool):
         if not p:
             self._label_preview()
             return
-        try:
-            d = fitz.open(p)
-            rules = d.get_page_labels() if not d.needs_pass else []
-            d.close()
-        except Exception:  # noqa: BLE001
-            rules = []
+        rules = self.look(lambda d: d.get_page_labels() if d.is_pdf else [], []) or []
         for rule in rules:
             self._label_row(rule.get("startpage", 0) + 1, rule.get("style", "D"), rule.get("prefix", ""),
                             rule.get("firstpagenum", 1))
@@ -329,6 +372,7 @@ class PageSetupTool(_FileTool):
 # ============================================================================ headers, footers, Bates, stamps
 class StampsTool(_FileTool):
     key = "stamps"
+    IN_PLACE = True
 
     def __init__(self, page):
         super().__init__(page)
@@ -450,7 +494,8 @@ class StampsTool(_FileTool):
             first, last = res[0][1], res[-1][2]
             a = pp.bates_text(self.b_prefix.text(), first, self.b_digits.value(), self.b_suffix.text())
             b = pp.bates_text(self.b_prefix.text(), last, self.b_digits.value(), self.b_suffix.text())
-            return f"{len(res)} file(s) numbered {a} – {b}", [r[0] for r in res]
+            return (f"{len(res)} files numbered {a} – {b}" if len(res) > 1 else f"Pages numbered {a} – {b}"), \
+                [r[0] for r in res]
         self.job("bates_files", text, self.b_go, busy="Numbering…", determinate=len(files) > 1, paths=files,
                  prefix=self.b_prefix.text(), start=self.b_start.value(), digits=self.b_digits.value(),
                  suffix=self.b_suffix.text(), spot=self.b_spot.currentData(), password=pw)

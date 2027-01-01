@@ -174,6 +174,8 @@ def plain(s, limit: int = 0) -> str:
     s = re.sub(r"(?i)<\s*(br|/p|/div|/li)\s*/?>", "\n", s)
     s = re.sub(r"<[^>]+>", " ", s)
     s = html.unescape(s)
+    if re.search(r"&(?:amp|quot|apos|nbsp|#\d{2,5}|[lr]squo|[lr]dquo|[mn]dash|hellip);", s):
+        s = html.unescape(s)                            # (Phase 139: some feeds write "&amp;amp;")
     s = re.sub(r"[ \t\r\f\v]+", " ", s)
     s = re.sub(r" ([.,;:!?])", r"\1", s)
     s = re.sub(r"\s*\n\s*", "\n", s).strip()
@@ -659,6 +661,12 @@ def news(settings=None, force: bool = False, feeds=None) -> tuple[list[NewsItem]
         if stale:
             return [NewsItem(**x) for x in stale.get("items", [])], problems
     return items, problems
+
+
+def opens_outside(url: str) -> bool:
+    """30 Dec 2026: a link that can only be read in the browser. Google News gives no address of the article itself, only its own
+    page that sends a browser on – read here it has no text, so every such story opened empty."""
+    return (urlparse(url).hostname or "").lower() == "news.google.com"
 
 
 def news_article(url: str, settings=None):

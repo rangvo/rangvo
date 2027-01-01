@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import pymupdf
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -30,10 +31,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QStackedWidget, QTabWidget, QTextBrowser, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget, QWidgetAction, QApplication)
 
+from shiboken6 import isValid
+
 from .. import paths, reader_comfort as rcm, reader_core as rc
 from ..config import Settings
 from ..library import Book, Library, unknown_author
 from . import spell_ui, theme
+from .steps import Stepwise
 from .bridge import run_in_thread
 from .files import show_in_folder
 
@@ -48,6 +52,17 @@ def pix_to_qimage(pix: pymupdf.Pixmap) -> QImage:
 
 
 # =========================================================================== canvas
+COVER_DUE = Qt.UserRole + 7    # Phase 143: a book on the list whose cover isn't shown yet
+AHEAD_MS = 220                 # Phase 143: a page that stood this long – the next one is drawn
+
+
+def _tell(w: QWidget, text: str) -> None:
+    """A result in the window's bottom line – nothing to close (30 Dec 2026; a problem still opens a window)."""
+    bar = getattr(w.window(), "statusBar", None)
+    if bar is not None:
+        bar().showMessage(text, 10000)
+
+
 class PageCanvas(QWidget):
     """Paints the visible pages; handles annotation tools and word look-up."""
     word_clicked = Signal(int, float, float)          # page, x, y (page coordinates)
@@ -152,13 +167,18 @@ class PageCanvas(QWidget):
                 del self.cache[k]
         self.update()
 
+    def _key(self, page, zoom: float) -> tuple:
+        ink = bool(getattr(self.r, "ink", False))                  # Phase 110: darker ink for faded scans
+        return (page, round(zoom, 3), self.r.theme, round(self.devicePixelRatioF(), 2), self.paper_kind(), ink)
+
+    def drawn(self, page, zoom: float) -> bool:
+        return self._key(page, zoom) in self.cache
+
     def pixmap(self, page, zoom: float) -> QPixmap:
         if isinstance(page, str):                          # Phase 52: the back cover / an empty page (made here)
             return self._made_page(page, zoom)
-        dpr = self.devicePixelRatioF()
-        kind = self.paper_kind()
-        ink = bool(getattr(self.r, "ink", False))                  # Phase 110: darker ink for faded scans
-        key = (page, round(zoom, 3), self.r.theme, round(dpr, 2), kind, ink)
+        key = self._key(page, zoom)
+        dpr, kind, ink = self.devicePixelRatioF(), key[4], key[5]
         pm = self.cache.get(key)
         if pm is None:
             pix = rc.render_page(self.r.doc, page, zoom * dpr, self.r.theme, ink_darken=ink)
@@ -226,22 +246,27 @@ class PageCanvas(QWidget):
             for hr in self.r.hits_on(page):
                 p.fillRect(self.to_widget(page, hr), QColor(255, 200, 0, 90))
         if self.reading is not None:                           # Phase 91: the words being read aloud
-            under = QColor(theme.ACCENT)
+            under = QColor(theme.MARK)
             under.setAlpha(42)
             for w in self.reading[1]:
                 r = self.to_widget(self.reading[0], pymupdf.Rect(w[:4]))
                 if not r.isNull():
                     p.fillRect(r.adjusted(-1, 0, 1, 1), under)
         if self.sel is not None:                               # Phase 91: the selected words
-            sel_c = QColor(theme.ACCENT)
+            sel_c = QColor(theme.MARK)
             sel_c.setAlpha(80)
             for w in self.sel[1]:
                 r = self.to_widget(self.sel[0], pymupdf.Rect(w[:4]))
                 if not r.isNull():
                     p.fillRect(r.adjusted(-1, -1, 1, 1), sel_c)
-        if self._drag and self._cur and self.tool in rc.ANNOT_KINDS:
-            p.setPen(QPen(QColor(theme.ACCENT), 1, Qt.DashLine))
-            p.drawRect(QRect(self._drag, self._cur).normalized())
+        if self._drag and self._cur and self.tool in rc.ANNOT_KINDS:      # 30 Dec 2026: the very words, while dragging
+            page, words = self._marking(self._cur)
+            c = QColor(*(int(255 * v) for v in rc.ANNOT_COLORS[self.tool]))
+            c.setAlpha(110)
+            for w in words:
+                r = self.to_widget(page, pymupdf.Rect(w[:4]))
+                if not r.isNull():
+                    p.fillRect(r if self.tool == "highlight" else QRect(r.left(), r.bottom() - 2, r.width(), 3), c)
         if self._ink:
             path = QPainterPath(self._ink[0])
             for pt in self._ink[1:]:
@@ -303,6 +328,13 @@ class PageCanvas(QWidget):
         if self.tool == "select":
             self.clear_selection()
 
+    def _marking(self, to: QPoint) -> tuple:
+        """(page, the words between where the drag began and `to`)"""
+        page, rect = self.slot_at(self._drag)
+        if not isinstance(page, int):
+            return None, []
+        return page, rc.words_between(self.words(page), self.to_page(rect, self._drag), self.to_page(rect, to))
+
     def mouseMoveEvent(self, e):
         if self._curl_drag is not None:                        # Phase 49: the paper follows the pointer
             curl, press, d0, track = self._curl_drag
@@ -360,12 +392,10 @@ class PageCanvas(QWidget):
             return
         try:
             if self.tool in rc.ANNOT_KINDS:
-                a = self.to_page(rect, start)
-                b = self.to_page(rect, end)
-                sel = pymupdf.Rect(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
-                if sel.width < 3:
-                    sel = pymupdf.Rect(a[0] - 2, a[1] - 2, a[0] + 2, a[1] + 2)
-                if rc.add_text_markup(self.r.doc, page, sel, self.tool):
+                self._drag = start
+                _page, words = self._marking(end)
+                self._drag = None
+                if words and rc.add_markup_words(self.r.doc, page, words, self.tool):
                     self.annotated.emit(page)
             elif self.tool == "note":
                 x, y = self.to_page(rect, start)
@@ -476,6 +506,7 @@ class ReaderView(QWidget):
         self._focus_hidden: list = []
         self.dirty = False
         self.hits: list[tuple[int, pymupdf.Rect]] = []
+        self._found: dict | None = None                   # Phase 143: the search that is going on, or was done last
         self.tts = None
         self.clock = None                 # Phase 46: reading_log.ReadingClock while a book is open
         self.timer_goal_s = 0.0           # Phase 46: a timed reading session (seconds of real reading wanted)
@@ -689,6 +720,7 @@ class ReaderView(QWidget):
         bl = QVBoxLayout(bars)
         bl.setContentsMargins(8, 6, 8, 6)
         bl.setSpacing(4)
+        bar.setSpacing(2)                              # (Phase 138: 1093 px wide = 1366 at 125 %)
         bl.addLayout(bar)
         self.bars = bars
         self.book_bar = QProgressBar(objectName="thinBar", textVisible=False, maximum=1000)
@@ -709,8 +741,12 @@ class ReaderView(QWidget):
         self.rec_timer.start()
         self.reflow.verticalScrollBar().valueChanged.connect(lambda _v: self._poke())
 
+        from .book_view import warm
+        warm(getattr(settings, "reader_paper", "offset"))
         self.auto_timer = QTimer(self)
         self.auto_timer.timeout.connect(self._auto_step)
+        self.ahead = QTimer(self, singleShot=True)            # Phase 143
+        self.ahead.timeout.connect(self._draw_ahead)
         self.save_pos = QTimer(self, singleShot=True, interval=1500)
         self.save_pos.timeout.connect(self._store_position)
 
@@ -783,7 +819,7 @@ class ReaderView(QWidget):
         self.theme_box.blockSignals(False)
         self.dirty = False
         self.save_b.setEnabled(False)
-        self.hits = []
+        self.hits, self._found = [], None
         self._toc_cache = []
         for w in (self.font_minus, self.font_plus):
             w.setEnabled(doc.reflowable)
@@ -1358,9 +1394,37 @@ class ReaderView(QWidget):
         self._poke()
         self._update_title()
         self.save_pos.start()
+        self.ahead.start(AHEAD_MS)
+
+    def _draw_ahead(self) -> None:
+        """Phase 143: once a page has stood for a moment, the one you will probably turn to is drawn too – one page at a
+        time, so a turn starts at once (a scanned page took 0.1 s and more, in the middle of the turn)."""
+        if not self.doc or not self.canvas.isVisible() or self.canvas.turning is not None or \
+                self.center.currentWidget() is self.reflow:
+            return
+        n = self.doc.page_count
+        if self.mode == "scroll":
+            pages = [self.page + 1, self.page + 2]
+        elif self.booklike() and self.canvas.book_geo:
+            from .book_view import spread
+            t = self._target(1)
+            pages = list(spread(t, n)) if t is not None else []
+        else:
+            step = 2 if self.mode == "dual" else 1
+            pages = [self.page + step, self.page + 2 * step - 1]
+        for p in pages:
+            if isinstance(p, int) and 0 <= p < n and not self.canvas.drawn(p, self.zoom):
+                try:
+                    self.canvas.pixmap(p, self.zoom)
+                except Exception:  # (a damaged page: said when you get there)
+                    log.info("page %s was not drawn ahead", p + 1, exc_info=True)
+                    return
+                self.ahead.start(60)
+                return
 
     def _scrolled(self, v):
         self._poke()
+        self.ahead.start(AHEAD_MS)
         if self.mode != "scroll" or getattr(self, "_scrolling", False) or not self.doc:
             return
         mid = v + self.area.viewport().height() // 3
@@ -1564,7 +1628,7 @@ class ReaderView(QWidget):
             return
         notes = rcm.collect_notes(self.doc.doc)
         if not notes:
-            QMessageBox.information(self, "Reader", "Nothing is highlighted or noted in this book yet.")
+            _tell(self, "Nothing is highlighted or noted in this book yet.")
             return
         base = os.path.splitext(self.book.path)[0] + " - notes"
         path, flt = QFileDialog.getSaveFileName(self, "Export notes & highlights", base + ".md",
@@ -1581,7 +1645,7 @@ class ReaderView(QWidget):
             QMessageBox.warning(self, "Reader", f"Couldn't write the notes:\n{e}")
             return
         self.notes_exported = path
-        QMessageBox.information(self, "Reader", f"{len(notes)} note(s) and highlight(s) saved:\n{path}")
+        _tell(self, f"{len(notes)} note{'s' if len(notes) != 1 else ''} saved: {path}")
 
     def _toggle_side(self):
         self.side.setVisible(self.side_b.isChecked())
@@ -1606,16 +1670,63 @@ class ReaderView(QWidget):
     def _search(self):
         text = self.search_edit.text().strip()
         if not self.doc or not text:
-            self.hits = []
+            self.hits, self._found = [], None
             self.canvas.update()
             return
-        self.hits = rc.search(self.doc, text)
-        if not self.hits:
-            QMessageBox.information(self, "Search", f"“{text}” was not found.")
+        # Phase 143 (an 800-page book held the window for 0.6 s at every Enter): the pages after this one first, a few
+        # milliseconds at a time – the first match shows at once, the rest is counted while you read. Enter again goes on
+        # through what was found.
+        key = (id(self.doc), self.doc.page_count, self.doc.font_size, text.casefold())
+        if self._found is not None and self._found["key"] == key:
+            later = [p for p, _r in self.hits if p > self.page] or ([] if self._found["order"] else [p for p, _r in self.hits])
+            if later:
+                self._show_hit(min(later))
             return
-        later = [h for h in self.hits if h[0] > self.page] or self.hits
-        self.go(later[0][0], force=True)
-        self.title.setText(f"{len(self.hits)} match(es) for “{text}” – press Enter for the next one")
+        self.hits = []
+        n, at = self.doc.page_count, self.page
+        self._found = {"key": key, "text": text, "order": deque([*range(at + 1, n), *range(min(n, at + 1))]),
+                       "shown": False}
+        self._search_on(0.05)
+
+    def _search_on(self, for_s: float = 0.012) -> None:
+        """The next pages of the search – called again until the book is through."""
+        f = self._found
+        if f is None or self.doc is None or f["key"][0] != id(self.doc) or f["key"][1] != self.doc.page_count:
+            self._found = None
+            return
+        end = time.perf_counter() + for_s
+        order, before = f["order"], len(self.hits)
+        while order and len(self.hits) < rc.MAX_HITS and time.perf_counter() < end:
+            page = order.popleft()
+            self.hits += [(page, r) for r in rc.search_page(self.doc, page, f["text"])]
+        if len(self.hits) >= rc.MAX_HITS:
+            order.clear()
+        if not order:
+            self.hits.sort(key=lambda h: h[0])
+        if self.hits and not f["shown"]:
+            f["shown"] = True
+            self._show_hit(min([p for p, _r in self.hits if p > self.page] or [p for p, _r in self.hits]))
+        elif len(self.hits) != before:
+            self._say_hits()
+            self.canvas.update()
+        if order:
+            QTimer.singleShot(0, self._search_on)
+            return
+        self._say_hits()
+        if not self.hits:
+            self._found = None
+            self.title.setText(f"“{f['text']}” is not in this book")        # (30 Dec 2026: no window to close, as Acrobat and Chrome)
+
+    def _show_hit(self, page: int) -> None:
+        self.go(page, force=True)
+        self._say_hits()
+
+    def _say_hits(self) -> None:
+        f = self._found
+        if f is None or not self.hits:
+            return
+        some = " so far" if f["order"] else ""
+        self.title.setText(f"{len(self.hits)} match(es){some} for “{f['text']}” – press Enter for the next one")
 
     def hits_on(self, page: int):
         return [r for p, r in self.hits if p == page]
@@ -2348,7 +2459,7 @@ class ReaderView(QWidget):
 
 
 # =========================================================================== bookshelf
-class LibraryPage(QWidget):
+class LibraryPage(QWidget, Stepwise):
     pdf_tools = Signal(str, str)                      # path, tool (forwarded from the reader)
     open_in_app = Signal(str, str)                    # Phase 42: path, where – route a book to any in-app tool
     batch_requested = Signal(list, str)               # Phase 44: paths, "ebook" – convert several books at once
@@ -2356,8 +2467,11 @@ class LibraryPage(QWidget):
     view_changed = Signal()                           # Phase 110: shelf ⇄ book ⇄ details – the window folds its menu in the Reader
     reader_focus = Signal(bool)                       # Phase 110: the Reader's focus mode on / off
 
-    def __init__(self, settings: Settings, library: Library | None = None, parent=None):
+    def __init__(self, settings: Settings, library: Library | None = None, parent=None, in_steps: bool = False):
         super().__init__(parent)
+        self.start_making(self._make(settings, library), in_steps)
+
+    def _make(self, settings: Settings, library: Library | None):
         self.s = settings
         self.lib = library or Library()
         self.shelf = "home"
@@ -2395,6 +2509,12 @@ class LibraryPage(QWidget):
         self.grid.setSpacing(8)
         self.grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.grid.itemDoubleClicked.connect(lambda it: self.open_book(it.data(Qt.UserRole)))
+        self._due_books: dict[str, Book] = {}               # Phase 143: books on the list whose cover still comes
+        self._making_cover = False
+        self._home_wants: OrderedDict = OrderedDict()
+        self._no_cover: set[str] = set()
+        self.cover_timer = QTimer(self, singleShot=True)
+        self.cover_timer.timeout.connect(self._next_covers)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._menu)
         self.empty = QLabel("Your library is empty. Add books (PDF, EPUB, MOBI, AZW3, FB2, CBZ/CBR, TXT…) "
@@ -2404,9 +2524,22 @@ class LibraryPage(QWidget):
         gl = QVBoxLayout(grid_page)
         gl.setContentsMargins(0, 0, 0, 0)
         gl.addWidget(self.empty)
+        self.lost_bar = QFrame(objectName="card")          # Phase 139: books whose file is gone (they were only red)
+        lb = QHBoxLayout(self.lost_bar)
+        lb.setContentsMargins(12, 6, 8, 6)
+        self.lost_l = QLabel(wordWrap=True)
+        self.lost_b = QPushButton(theme.icon("folder-search-outline"), "Find them…")
+        self.lost_b.setToolTip("Show the folder they are in now")
+        self.lost_b.clicked.connect(lambda: self.find_lost())
+        lb.addWidget(self.lost_l, 1)
+        lb.addWidget(self.lost_b)
+        self.lost_bar.hide()
+        gl.addWidget(self.lost_bar)
         gl.addWidget(self.grid, 1)
         from .library_home import BookDetails, HomeView     # Phase 46
-        self.home = HomeView(self.lib, settings, self._cover_file)
+        yield
+        self.home = HomeView(self.lib, settings, self._cover_soon)
+        yield
         self.home.open_book.connect(self.open_book)
         self.home.show_details.connect(self.show_details)
         self.home.show_shelf.connect(self.select_shelf)
@@ -2427,8 +2560,10 @@ class LibraryPage(QWidget):
         sl.setContentsMargins(0, 0, 0, 0)
         sl.addWidget(self.shelves)
         sl.addLayout(right, 1)
+        yield
 
         self.reader = ReaderView(self.lib, settings)
+        yield
         self.reader.back.connect(self._show_shelf)
         self.reader.pdf_tools.connect(self.pdf_tools.emit)
         self.reader.details.connect(self._details_from_reader)
@@ -2446,11 +2581,13 @@ class LibraryPage(QWidget):
         self.world_details.read.connect(self.open_book)
         self.world_details.find_free.connect(self.find_files.emit)
         self.world_details.wished.connect(self.refresh_shelves)
+        self.world_details.on_shelf.connect(self.refresh_shelves)
         self.stack = QStackedWidget()
         self.stack.addWidget(shelf_page)
         self.stack.addWidget(self.reader)
         self.stack.addWidget(self.details)
         self.stack.addWidget(self.world_details)
+        yield
         self.stack.currentChanged.connect(lambda _i: self.view_changed.emit())
         self.reader.focus_changed.connect(self.reader_focus.emit)
         lay = QVBoxLayout(self)
@@ -2458,6 +2595,7 @@ class LibraryPage(QWidget):
         lay.addWidget(self.stack)
         self.covers_dir = paths.data_dir() / "covers"
         self.covers_dir.mkdir(exist_ok=True)
+        yield
         self.refresh_shelves()
         if settings.library_sync_folder or settings.webdav_url:
             QTimer.singleShot(1500, lambda: self.sync(quiet=True))
@@ -2492,7 +2630,7 @@ class LibraryPage(QWidget):
             if key and key.split(":", 1)[0] in ("author", "series", "tag") and len(label) > 24:
                 it.setToolTip(label)      # (the whole name – the list cuts it with "…")
             if key and key.startswith("merge:"):          # Phase 107: an offer, in the accent colour
-                it.setForeground(QColor(theme.ACCENT))
+                it.setForeground(QColor(theme.MARK))
                 it.setToolTip("Click: one person or two?")
             if header:                    # Phase 46: a group heading – click it to fold / unfold the group
                 it.setFlags(Qt.ItemIsEnabled)
@@ -2639,20 +2777,134 @@ class LibraryPage(QWidget):
         books = self.lib.query("all" if self.shelf in ("home", "wish") else self.shelf, text)
         self.grid.clear()
         self.empty.setVisible(not self.lib.all())
+        lost, due = 0, False
+        from .library_home import skeleton_cover
+        blank = QIcon(skeleton_cover(120, 170))
         for b in books:
             label = b.title if len(b.title) < 48 else b.title[:46] + "…"
             sub = (b.author or b.fmt) + (f" · {b.progress:.0f}%" if b.progress else "")
             if self.shelf.startswith("series:") and b.series_index:
                 sub = f"Book {b.series_index:g} · " + sub
-            it = QListWidgetItem(self._cover(b), f"{'★ ' if b.favorite else ''}{label}\n{sub}")
+            gone = not os.path.exists(b.path)
+            if gone:
+                lost += 1
+                sub = "file missing"
+            it = QListWidgetItem(self._cover_now(b, blank), f"{'★ ' if b.favorite else ''}{label}\n{sub}")
             it.setData(Qt.UserRole, b.id)
+            it.setData(COVER_DUE, it.icon().cacheKey() == blank.cacheKey())
+            due = due or it.data(COVER_DUE)
             it.setToolTip(f"{b.title}\n{b.author}\n{b.path}")
-            if not os.path.exists(b.path):
-                it.setForeground(QColor(theme.ERR))
+            if gone:
+                it.setForeground(QColor(theme.MUTED))
                 it.setToolTip(it.toolTip() + "\n(file missing)")
             self.grid.addItem(it)
+        self.lost_l.setText(f"{lost} book{'s aren' if lost != 1 else ' isn'}'t where "
+                            f"{'they were' if lost != 1 else 'it was'} – moved, renamed or deleted.")
+        self.lost_bar.setVisible(lost > 0)
+        self._due_books = {b.id: b for b in books} if due else {}
+        if due:
+            self.cover_timer.start(0)
 
-    def _cover_file(self, b: Book) -> str:
+    # Phase 143 (500 books on "All books" held the window for seconds: every cover read, scaled and – the first time – made
+    # from the book itself before the list showed): the list comes at once, covers follow, those on the screen first.
+    def _cover_now(self, b: Book, blank: QIcon) -> QIcon:
+        from .library_home import cover_kept
+        path = self._cover_file(b, make=False)
+        pm = cover_kept(path, 120, 170) if path else None
+        return QIcon(pm) if pm is not None else blank
+
+    def _next_covers(self) -> None:
+        if not self._due_books or self._making_cover:
+            return                                              # (goes on when that cover is made)
+        if not self.grid.isVisible():
+            self.cover_timer.start(500)
+            return
+        items = [it for it in (self.grid.item(i) for i in range(self.grid.count())) if it.data(COVER_DUE)]
+        if not items:
+            self._due_books = {}
+            return
+        view = self.grid.viewport().rect().adjusted(0, -60, 0, 260)
+        items.sort(key=lambda it: not self.grid.visualItemRect(it).intersects(view))        # (keeps the order otherwise)
+        end = time.perf_counter() + 0.010
+        for it in items:
+            b = self._due_books.get(it.data(Qt.UserRole))
+            if b is not None and not self._cover_file(b, make=False) and os.path.exists(b.path):
+                self._make_cover(b)
+                return
+            self._set_cover(it, b)
+            if time.perf_counter() > end:
+                break
+        self.cover_timer.start(0)
+
+    def _set_cover(self, it: QListWidgetItem, b: Book | None) -> None:
+        from .library_home import cover_pixmap                  # Phase 46: a tidy placeholder instead of an icon
+        it.setData(COVER_DUE, False)
+        if b is not None:
+            it.setIcon(QIcon(cover_pixmap(b, lambda x: self._cover_file(x, make=False), 120, 170)))
+
+    def _make_cover(self, b: Book) -> None:
+        """A cover made from the book itself – opening it and drawing its first page: in a thread, one at a time."""
+        self._making_cover = True
+        run_in_thread(lambda: self._cover_file(b), lambda _p: self._cover_made(b), lambda _m: self._cover_made(b))
+
+    def _cover_soon(self, b: Book) -> str:
+        """For Home: the cover's file, or "" (the drawn stand-in) while it is being made – then Home is drawn again."""
+        path = self._cover_file(b, make=False)
+        if not path and b.id not in self._no_cover and os.path.exists(b.path):
+            self._home_wants[b.id] = b
+            if not self._making_cover:
+                self._make_cover(self._home_wants.popitem(last=False)[1])
+        return path
+
+    def _cover_made(self, b: Book) -> None:
+        self._making_cover = False
+        if not isValid(self):
+            return
+        if not self._cover_file(b, make=False):
+            self._no_cover.add(b.id)                             # (a damaged book: not tried again and again)
+        self._home_wants.pop(b.id, None)
+        if self._home_wants:
+            self._make_cover(self._home_wants.popitem(last=False)[1])
+        elif self.views.currentWidget() is self.home and self.home.isVisible():
+            self.home.refresh()
+        for i in range(self.grid.count()):
+            it = self.grid.item(i)
+            if it.data(Qt.UserRole) == b.id and it.data(COVER_DUE):
+                self._set_cover(it, b)
+        self.cover_timer.start(0)
+
+    def find_lost(self, folder: str = "") -> None:
+        """Phase 139: all missing books at once – you show the folder, Rangvo knows them by their contents."""
+        folder = folder or QFileDialog.getExistingDirectory(self, "Where are the books now?", self.s.download_dir)
+        if not folder:
+            return
+        self.lost_b.setEnabled(False)
+        self.lost_l.setText("Looking for the books…")
+
+        def look():
+            places = []
+            for here, dirs, _files in os.walk(folder):
+                dirs[:] = [d for d in dirs if not d.startswith((".", "$"))]
+                places.append(here)
+                if len(places) >= 5000:
+                    break
+            return self.lib.relink_missing(places)
+
+        def done(n):
+            self.lost_b.setEnabled(True)
+            self.refresh_shelves()
+            left = sum(1 for b in self.lib.all() if not os.path.exists(b.path))
+            if left:
+                self.lost_l.setText((f"{n} found. " if n else "None of them is in that folder. ") +
+                                    f"{left} still missing – try another folder, or right-click a book to remove it.")
+
+        def failed(e):
+            self.lost_b.setEnabled(True)
+            self.refresh_books()
+            QMessageBox.warning(self, "Library", str(e))
+        run_in_thread(look, done, failed)
+
+    def _cover_file(self, b: Book, make: bool = True) -> str:
         """The cover picture (made once from the first page and kept), or "" when there is none. Phase 49: a book
         whose file has no cover picture (its first page is text) shows Open Library's cover once it was fetched."""
         if b.own_cover == 0 and b.online_cover:
@@ -2661,31 +2913,64 @@ class LibraryPage(QWidget):
             if online:
                 return online
         png = self.covers_dir / f"{b.id}.png"
-        if not png.exists() and os.path.exists(b.path):
+        if make and not png.exists() and os.path.exists(b.path):
             try:
                 d = rc.open_document(b.path, font_size=10, convert=False)   # (Phase 64: not a DjVu conversion here)
                 w, _h = d.doc[0].rect.width, d.doc[0].rect.height
                 pix = d.doc[0].get_pixmap(matrix=pymupdf.Matrix(240 / max(1, w), 240 / max(1, w)), alpha=False)
-                pix.save(str(png))
                 d.close()
+                part = png.with_suffix(f".{threading.get_ident()}.part")       # (whole or not at all: another thread may look)
+                part.write_bytes(pix.tobytes("png"))
+                os.replace(part, png)
             except Exception:  # noqa: BLE001
                 pass
         return str(png) if png.exists() else ""
 
-    def _cover(self, b: Book) -> QIcon:
-        from .library_home import cover_pixmap               # Phase 46: a tidy placeholder instead of an icon
-        return QIcon(cover_pixmap(b, self._cover_file, 120, 170))
-
     # ------------------------------------------------------------- actions
-    def add_paths(self, paths_: list[str]) -> int:
-        n = 0
-        for p in paths_:
-            if os.path.isdir(p):
-                n += len(self.lib.add_folder(p))
-            elif self.lib.add(p):
-                n += 1
-        self.refresh_shelves()
-        return n
+    def add_paths(self, paths_: list[str], done=None) -> int:
+        """Files: added now, returns how many. A folder, or many files (Phase 143: 500 books held the window for 10–20 s):
+        in a thread, the count in the status bar; `done(n)` at the end."""
+        paths_ = list(paths_)
+        if len(paths_) <= 5 and not any(os.path.isdir(p) for p in paths_):
+            n = sum(1 for p in paths_ if self.lib.add(p))
+            self.refresh_shelves()
+            if done:
+                done(n)
+            return n
+        count = [0]
+
+        def work():
+            for p in paths_:
+                if os.path.isdir(p):
+                    before = count[0]
+                    self.lib.add_folder(p, seen=lambda k, before=before: count.__setitem__(0, before + k))
+                elif self.lib.add(p):
+                    count[0] += 1
+            return count[0]
+        say = QTimer(self, interval=300)
+        say.timeout.connect(lambda: self._status(f"Adding books… {count[0]} so far"))
+        say.start()
+
+        def over(n):
+            say.stop()
+            say.deleteLater()
+            if not isValid(self):
+                return
+            self._status(f"Added {n} book(s).")
+            self.refresh_shelves()
+            if done:
+                done(n)
+
+        def failed(msg):
+            over(count[0])
+            QMessageBox.warning(self, "Library", str(msg))
+        run_in_thread(work, over, failed)
+        return 0
+
+    def _status(self, text: str) -> None:
+        win = self.window()
+        if hasattr(win, "statusBar"):
+            win.statusBar().showMessage(text, 4000)
 
     def _add_files(self):
         exts = " ".join(f"*{e}" for e in sorted(rc.BOOK_EXTS))
@@ -2695,8 +2980,8 @@ class LibraryPage(QWidget):
     def _add_folder(self):
         d = QFileDialog.getExistingDirectory(self, "Add every book in a folder")
         if d:
-            n = self.add_paths([d])
-            QMessageBox.information(self, "Library", f"Added {n} book(s).")
+            self.add_paths([d], done=lambda n: _tell(self, f"Added {n} book{'s' if n != 1 else ''}." if n else
+                                                        "No new books in that folder."))
 
     def open_path(self, path: str):
         b = self.lib.add(path) or self.lib.by_path(path)
@@ -2996,10 +3281,18 @@ class LibraryPage(QWidget):
     def sync(self, quiet: bool = False):
         s = self.s
         if not (s.library_sync_folder or s.webdav_url):
-            if not quiet:
-                QMessageBox.information(self, "Sync", "Choose a sync folder (e.g. inside OneDrive, Dropbox or "
-                                        "Google Drive) or a WebDAV server in Settings → Library.")
-            return
+            if quiet:
+                return
+            # 30 Dec 2026: before, a message sent the user to Settings → Library. Now the folder is chosen here, and it goes on
+            start = next((d for d in (os.environ.get("OneDrive"), os.path.expanduser("~/Dropbox"),
+                                      os.path.expanduser("~/OneDrive")) if d and os.path.isdir(d)), "")
+            d = QFileDialog.getExistingDirectory(self, "Choose a folder that all your PCs share (OneDrive, Dropbox, Google Drive)",
+                                                 start)
+            if not d:
+                return
+            s.library_sync_folder = os.path.normpath(d)
+            from .. import config
+            config.save(s)
         self.sync_b.setEnabled(False)
 
         def work():
@@ -3014,7 +3307,8 @@ class LibraryPage(QWidget):
             self.sync_b.setEnabled(True)
             self.refresh_shelves()                  # tags / favourites from other PCs show up too
             if not quiet:
-                QMessageBox.information(self, "Sync", f"Synced. {n} book(s) updated from your other devices.")
+                _tell(self, f"Synced – {n} book{'s' if n != 1 else ''} updated from your other PCs." if n else
+                      "Synced – everything is up to date.")
 
         def fail(e):
             self.sync_b.setEnabled(True)

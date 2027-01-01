@@ -16,6 +16,7 @@ Book files arrive with names and inner details written for catalogues, not for p
 """
 from __future__ import annotations
 
+import functools
 import os
 import re
 import unicodedata
@@ -105,6 +106,7 @@ def clean_title(t: str) -> tuple[str, str]:
     return t, lang
 
 
+@functools.lru_cache(maxsize=20_000)        # (Phase 143: the Library asks for the same names again and again)
 def clean_author(a: str) -> str:
     """One person's name as people write it: "Basu, Samareśa, 1924-1988" → "Samareśa Basu"; "SAMARESH BASU" →
     "Samaresh Basu"; "Author Unknown", "None" → "". Several names ("A; B", "A and B") → the first."""
@@ -183,6 +185,7 @@ def _fold(s: str) -> str:
     return " ".join(s.split())
 
 
+@functools.lru_cache(maxsize=20_000)
 def author_key(a: str) -> str:
     """The same for the same name however it is written: order ("Basu, Samaresa"), case, accents, the years of
     life, dots of initials. "" for no name."""
@@ -229,16 +232,22 @@ def best_spelling(names: list[str]) -> str:
 def near_authors(names: list[str], not_same: set | None = None) -> list[tuple[str, str]]:
     """Pairs of different names that are probably one person – to offer, never to merge by themselves. `not_same`:
     pairs you said are two people ("a|b" of their keys, sorted)."""
-    not_same = not_same or set()
-    uniq = sorted({n for n in names if n}, key=str.lower)
+    return list(_near(tuple(sorted({n for n in names if n}, key=str.lower)), frozenset(not_same or ())))
+
+
+@functools.lru_cache(maxsize=4)
+def _near(uniq: tuple, not_same: frozenset) -> tuple:
+    # Phase 143: a pair can only be one person when the first full first names begin alike (or are the same) – see same_person().
+    # Looked at first, so that a library with many authors doesn't compare every name with every other letter by letter.
+    begins = [(full[0][:3] if (full := [x for x in _parts(a)[1] if len(x) > 1]) else "") for a in uniq]
     out = []
     for i, a in enumerate(uniq):
-        for b in uniq[i + 1:]:
-            if pair_id(a, b) in not_same:
-                continue
-            if same_person(a, b):
-                out.append((a, b))
-    return out
+        if not begins[i]:
+            continue
+        for k in range(i + 1, len(uniq)):
+            if begins[k] == begins[i] and same_person(a, uniq[k]) and pair_id(a, uniq[k]) not in not_same:
+                out.append((a, uniq[k]))
+    return tuple(out)
 
 
 def pair_id(a: str, b: str) -> str:

@@ -55,11 +55,10 @@ def test_every_target_names_something_that_exists():
     from udp.converter import OPERATIONS, PRESETS
     from udp.gui.pdf_page import TOOLS
     from udp.gui.quick_edit import PURPOSES, STEPS
+    from udp.gui.settings_dialog import SettingsDialog
     from udp.gui.video_editor import SmartDialog
     pdf = {t[0] for t in TOOLS}
     steps = {s[0] for s in STEPS}
-    src = open(os.path.join(os.path.dirname(__file__), "..", "udp", "gui", "settings_dialog.py"),
-               encoding="utf-8").read()
     for c in commands.COMMANDS:
         kind, _, arg = c.target.partition(":")
         if kind == "pdf":
@@ -73,14 +72,13 @@ def test_every_target_names_something_that_exists():
         elif kind == "quick":
             assert arg in PURPOSES or arg in steps, c.id
         elif kind == "settings":
-            assert f'"{arg}")' in src.replace("&&", "&"), c.id
+            assert arg in {name for name, _how in SettingsDialog.SECTIONS}, c.id      # (Phase 140: the list itself)
         elif kind == "images":
             assert arg in ("Format & size", "Edit", "Watermark", "Output"), c.id
         elif kind == "player":
             assert arg in ("Playlist", "Tracks", "Audio", "Video", "Marks", "TV"), c.id
         elif kind == "page":
-            assert arg in ("downloads", "grabber", "search", "video", "images", "pdf", "recorder", "player",
-                           "library"), c.id
+            assert arg in {p for p, _a, _l in __import__("udp.app_keys", fromlist=["x"]).PAGES}, c.id
 
 
 # ------------------------------------------------------------------ the window

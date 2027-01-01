@@ -276,7 +276,7 @@ class EbookConvertDialog(QDialog):
         self.log = QPlainTextEdit(readOnly=True)
         self.log.setMaximumHeight(110)
         self.log.hide()
-        self.go_b = QPushButton(theme.icon("book-sync-outline", "#ffffff"), "Convert", objectName="primary")
+        self.go_b = QPushButton(theme.icon("book-sync-outline", "ON_ACCENT"), "Convert", objectName="primary")
         self.go_b.clicked.connect(self._go)
         self.stop_b = QPushButton(theme.icon("stop"), "Stop")
         self.stop_b.clicked.connect(lambda: self._stop and self._stop.set())

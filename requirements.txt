@@ -1,7 +1,8 @@
 # Universal Downloader Pro - Python packages
 PySide6>=6.6
 httpx>=0.27
-yt-dlp>=2025.1.1
+yt-dlp>=2025.11.12
+yt-dlp-ejs              # Phase 126: YouTube's challenge solver for yt-dlp (Unlicense; runs in Deno)
 imageio-ffmpeg>=0.5
 py7zr>=0.21
 pyzipper>=0.3.6
@@ -30,3 +31,4 @@ tzdata                 # Phase 65: time-zone data for the signing time on Window
 kokoro-onnx>=0.6        # Phase 91: the Reader's natural voice (MIT; Kokoro-82M Apache-2.0, downloaded once; brings onnxruntime, phonemizer GPL-3.0, espeakng-loader)
 ddgs>=9.16             # Phase 105: DuckDuckGo for Find Files' personal-use web search (MIT; brings primp) – optional
 comtypes>=1.4; sys_platform == "win32"   # Phase 96: the scanner (WIA) and Office spoken to directly – no PowerShell started (MIT)
+onnxruntime>=1.18      # Phase 113: the photo enhancer's AI on the processor (MIT; it already came with kokoro-onnx)

@@ -10,6 +10,7 @@ around or undoing never draws them again – only pages whose content changed ar
 from __future__ import annotations
 
 import os
+import time
 
 import pymupdf as fitz
 from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QSize, Qt, QTimer, Signal
@@ -22,6 +23,7 @@ from . import theme
 INSERT_FILTER = ("PDF, pictures, documents (*.pdf *.png *.jpg *.jpeg *.webp *.heic *.tif *.tiff *.bmp *.gif *.docx "
                  "*.doc *.odt *.rtf *.xlsx *.xls *.pptx *.ppt *.epub *.xps *.txt *.html *.htm *.svg);;All files (*)")
 STRIP, GRID = "strip", "grid"
+AT_ONCE = 80                                    # Phase 143: a PDF with more pages gets its list in small pieces
 SIZES = (110, 150, 200, 260, 330)               # thumbnail heights in the Organise view (Ctrl + mouse wheel)
 
 
@@ -36,6 +38,9 @@ def paper_name(rect) -> str:
             name = n + (" portrait" if h >= w else " landscape") + " · "
             break
     return f"{name}{w:.0f} × {h:.0f} mm"
+
+
+FRAME_ROOM = 5                   # the room beside the chosen page's frame (theme.py: QListWidget#pageList::item, margin)
 
 
 class PageList(QListWidget):
@@ -73,6 +78,18 @@ class PageList(QListWidget):
         super().resizeEvent(e)
         if self.on_resize:
             self.on_resize()
+
+    def balance(self, on: bool) -> None:
+        """31 Dec 2026: with a scroll bar on the right the same room is left on the left, so the pages lie in the middle of the panel
+        whether there is one or not."""
+        bar = self.verticalScrollBar()
+        w = bar.width() if on and bar.parentWidget() is not None and bar.parentWidget().isVisibleTo(self) else 0
+        if self.viewportMargins().left() != w:
+            self.setViewportMargins(w, 0, 0, 0)
+
+    def frame_rect(self, i: int) -> QRect:
+        """Where the frame of the chosen page is drawn for page `i`."""
+        return self.visualItemRect(self.item(i)).adjusted(FRAME_ROOM, 0, -FRAME_ROOM, 0)
 
     # ---- dragging pages
     def startDrag(self, actions):
@@ -191,7 +208,7 @@ class PageList(QListWidget):
         last = self.drop_at >= n
         rect = self.visualItemRect(self.item(n - 1 if last else self.drop_at))
         p = QPainter(self.viewport())
-        p.setPen(QPen(QColor(theme.ACCENT), 4))
+        p.setPen(QPen(QColor(theme.MARK), 4))
         if self.flow() == QListView.LeftToRight:
             x = rect.right() + 3 if last else rect.left() - 3
             p.drawLine(x, rect.top() + 4, x, rect.bottom() - 4)
@@ -220,7 +237,7 @@ class PagePanel(QWidget):
         self.list.moved.connect(self.move_to)
         self.list.copied.connect(self.copy_to)
         self.list.files.connect(self._dropped_files)
-        self.list.empty_text = "Open a PDF (Browse…) or drop one here – its pages appear here."
+        self.list.empty_text = "The pages appear here"
         self.list.zoomed.connect(self._zoom)
         self.list.on_resize = self._sizes
         self.list.itemClicked.connect(self._clicked)
@@ -235,6 +252,10 @@ class PagePanel(QWidget):
         self._syncing = False
         self._draw = QTimer(self, interval=0)
         self._draw.timeout.connect(self._draw_some)
+        self._todo: list[int] = []                          # Phase 143: pages whose item is still to be made
+        self._labels = False
+        self._rest = QTimer(self, interval=0)
+        self._rest.timeout.connect(self._rows_later)
         self._later = QTimer(self, singleShot=True, interval=40)
         self._later.timeout.connect(self.refresh)
         self.list.verticalScrollBar().valueChanged.connect(lambda _v: self._draw.start())
@@ -349,11 +370,15 @@ class PagePanel(QWidget):
         w = int(h * 0.78)
         self.list.setIconSize(QSize(w, h))
         cell = w + 30
-        if self.mode != GRID:                        # Phase 67: one column, as wide as the panel – pages centred
-            cell = max(cell, self.list.viewport().width() - 2)
+        strip = self.mode != GRID
+        self.list.balance(strip)
+        if self.list.spacing() != (0 if strip else 4):
+            self.list.setSpacing(0 if strip else 4)
+        if strip:                                    # one column, exactly as wide as the list: as much room left as right
+            cell = self.list.viewport().width()
         if self.list.gridSize() != QSize(cell, h + 46):
             self.list.setGridSize(QSize(cell, h + 46))
-        hint = QSize(cell, h + 40) if self.mode != GRID else QSize()
+        hint = QSize(cell, h + 40) if strip else QSize()
         for i in range(self.list.count()):              # (an item as wide as its cell: the picture centred in it)
             self.list.item(i).setSizeHint(hint)
 
@@ -383,7 +408,7 @@ class PagePanel(QWidget):
         try:
             if s is None:
                 lst.clear()
-                self._keys = []
+                self._keys, self._todo = [], []
                 self._cache.clear()
                 self._doc_id = None
                 self.count_l.setText("")
@@ -403,28 +428,21 @@ class PagePanel(QWidget):
                 if self.mode != GRID:
                     it.setSizeHint(QSize(lst.gridSize().width(), lst.gridSize().height() - 6))
                 lst.addItem(it)
-            labels = bool(doc.get_page_labels()) if doc.is_pdf else False
-            self._keys = []
-            for i in range(n):
-                key = s.page_key(i)
-                self._keys.append(key)
-                it = lst.item(i)
-                page = doc[i]
-                text = str(i + 1)
-                if labels:
-                    lab = page.get_label()
-                    if lab and lab != text:
-                        text += f" · {lab}"
-                if it.text() != text:
-                    it.setText(text)
-                rot = f" · turned {page.rotation}°" if page.rotation else ""
-                it.setToolTip(f"Page {i + 1} of {n} · {paper_name(page.rect)}{rot}")
-                got = self._cache.get(key)
-                it.setIcon(got[1] if got else self._placeholder(page.rect))
-                it.setData(Qt.UserRole, key)
-            if len(self._cache) > 3 * n + 200:            # forget thumbnails of pages that no longer exist
-                keep = set(self._keys)
-                self._cache = {k: v for k, v in self._cache.items() if k in keep}
+            self._labels = bool(doc.get_page_labels()) if doc.is_pdf else False
+            self._keys = [b""] * n
+            if n <= AT_ONCE:
+                self._todo = []
+                for i in range(n):
+                    self._row(i)
+                self._tidy_cache()
+            else:                                        # Phase 143: a long PDF – the pages you see now, the rest in small
+                near = max(0, min(n, self.t.view.pno) - AT_ONCE // 4)          # pieces (800 pages held the window 0.2–0.4 s)
+                first = list(range(near, min(n, near + AT_ONCE // 2)))
+                for i in first:
+                    self._row(i)
+                known = set(first)
+                self._todo = [i for i in range(n - 1, -1, -1) if i not in known]
+                self._rest.start()
             self.count_l.setText(f"{n} page{'s' if n != 1 else ''}")
             if select is not None:
                 lst.clearSelection()
@@ -441,6 +459,49 @@ class PagePanel(QWidget):
         self._enable()
         self._draw.start()
 
+    def _row(self, i: int) -> None:
+        """One page's item: its number, what it says under the pointer, its thumbnail if that is drawn already."""
+        s, it = self.t.session, self.list.item(i)
+        doc, n = s.doc, len(self._keys)
+        key = self._keys[i] = s.page_key(i)
+        page = doc[i]
+        text = str(i + 1)
+        if self._labels:
+            lab = page.get_label()
+            if lab and lab != text:
+                text += f" · {lab}"
+        if it.text() != text:
+            it.setText(text)
+        rot = f" · turned {page.rotation}°" if page.rotation else ""
+        it.setToolTip(f"Page {i + 1} of {n} · {paper_name(page.rect)}{rot}")
+        got = self._cache.get(key)
+        it.setIcon(got[1] if got else self._placeholder(page.rect))
+        it.setData(Qt.UserRole, key)
+
+    def _rows_later(self) -> None:
+        """The rest of a long PDF's items, a few milliseconds at a time."""
+        s = self.t.session
+        if s is None or self._doc_id != id(s) or s.doc.page_count != len(self._keys) or self.list.count() != len(self._keys):
+            self._todo = []                              # (another file, or pages came or went: refresh() comes)
+        end = time.perf_counter() + 0.008
+        was, self._syncing = self._syncing, True
+        try:
+            while self._todo and time.perf_counter() < end:
+                i = self._todo.pop()
+                if not self._keys[i]:
+                    self._row(i)
+        finally:
+            self._syncing = was
+        if not self._todo:
+            self._rest.stop()
+            self._tidy_cache()
+            self._draw.start()
+
+    def _tidy_cache(self) -> None:
+        if len(self._cache) > 3 * len(self._keys) + 200:      # forget thumbnails of pages that no longer exist
+            keep = set(self._keys)
+            self._cache = {k: v for k, v in self._cache.items() if k in keep}
+
     def _placeholder(self, rect) -> QIcon:
         h = self._thumb_h()
         w = max(8, int(h * rect.width / max(1.0, rect.height)))
@@ -450,7 +511,8 @@ class PagePanel(QWidget):
         pm.fill(QColor(235, 235, 235))
         return QIcon(pm)
 
-    def _visible_rows(self) -> list[int]:
+    def _visible_rows(self) -> tuple[list[int], set[int]]:
+        """All rows, those on the screen first – and which are on the screen."""
         lst, n = self.list, self.list.count()
         vp = lst.viewport().rect()
         first = lst.indexAt(vp.topLeft() + QPoint(8, 8)).row()
@@ -458,7 +520,8 @@ class PagePanel(QWidget):
         first = 0 if first < 0 else first
         last = n - 1 if last < 0 else last
         rows = list(range(max(0, first - 2), min(n, last + 3)))
-        return rows + [r for r in range(n) if r not in set(rows)]
+        seen = set(rows)
+        return rows + [r for r in range(n) if r not in seen], seen
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -473,9 +536,14 @@ class PagePanel(QWidget):
             return
         need = int(self._thumb_h() * max(1.0, self.devicePixelRatioF()))
         done = 0
-        for r in self._visible_rows():
+        rows, shown = self._visible_rows()
+        for r in rows:
             if r >= len(self._keys) or r >= s.doc.page_count:
                 continue
+            if not self._keys[r]:                          # (Phase 143: this page's turn hasn't come yet)
+                if self._todo and r not in shown:
+                    continue
+                self._row(r)
             key = self._keys[r]
             got = self._cache.get(key)
             if got and got[0] >= need:
@@ -706,11 +774,14 @@ class PagePanel(QWidget):
             a = m.addAction(theme.icon("arrow-down"), "Move to the end", lambda: self.move_to(rows, n))
             a.setEnabled(rows != list(range(n - len(rows), n)))
             m.addSeparator()
+            self.t._crop_entries(m, rows)
+            m.addSeparator()
             m.addAction("Select all pages\tCtrl+A", self.list.selectAll)
             return
         if rows:
             m.addAction(theme.icon("rotate-left"), "Rotate left\tCtrl+[", lambda: self.rotate(-90))
             m.addAction(theme.icon("rotate-right"), "Rotate right\tCtrl+]", lambda: self.rotate(90))
+            self.t._crop_entries(m, rows)
             m.addAction(theme.icon("content-duplicate"), "Duplicate\tCtrl+D", self.duplicate)
             m.addAction(theme.icon("delete-outline"), "Delete\tDel", self.delete)
             m.addSeparator()

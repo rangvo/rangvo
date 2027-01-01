@@ -66,6 +66,12 @@ class VoicePlayer(QObject):
         self._system = None             # the PC's own voice, for the other languages
         self._system_busy = False
         self._held = None
+        self._sent = b""                # (what went to the sound card last: given again to another one)
+        if sink_factory is None:
+            from . import sound_out
+            out = sound_out.follow()
+            if out is not None:
+                out.changed.connect(self.other_card)
         self.timer = QTimer(self)
         self.timer.setInterval(self.TICK)
         self.timer.timeout.connect(self._tick)
@@ -100,6 +106,23 @@ class VoicePlayer(QObject):
     def close(self):
         if self.reading:
             self.reading.close()
+
+    def other_card(self) -> None:
+        """A speaker or headphones came (30 Dec 2026): the reading goes on there, with the words not yet heard."""
+        if self.reading is None or self.sink is None:
+            return
+        new = self._factory(self)
+        if not getattr(new, "ok", False):
+            return
+        left = int(self.sink.queued() * rv.RATE) * 2
+        old, self.sink = self.sink, new
+        old.close()
+        if left:
+            self._written -= left
+            self._buf = self._sent[-left:] + self._buf
+        self._sent = b""
+        if self._paused:
+            self.sink.pause(True)
 
     def pause(self, on: bool = True):
         self._paused = on
@@ -155,6 +178,7 @@ class VoicePlayer(QObject):
             if n > 0:
                 w = self.sink.write(self._buf[:n])
                 self._written += w
+                self._sent = (self._sent + self._buf[:w])[-rv.RATE * 2:]
                 self._buf = self._buf[w:]
         r = self.reading.speed_ratio
         if r > 1.05 and not self._told_slow and self.reading._made > 6:

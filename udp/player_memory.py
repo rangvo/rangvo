@@ -1,10 +1,13 @@
 """Phase 64: what the Player remembers about each file or stream – where you stopped, and your bookmarks.
 
 Kept in <data>/player_memory.json: {key: {"pos": seconds, "dur": seconds, "at": unix time, "name": shown name,
-"marks": [[seconds, "name"], …]}}. The key is the file's full path (case as Windows compares it) or the stream's
+"marks": [[seconds, "name"], …], "tracks": {…}, "done": unix time}}. The key is the file's full path (case as Windows compares it) or the stream's
 address. Only things longer than a minute are remembered; stopping in the first 15 seconds or near the end (the
 last 5 %, at least 20 s) forgets the position – it starts from the beginning next time. At most 500 files; the
 oldest go first, but never one with bookmarks.
+
+Phase 145b: "tracks" – the sound and subtitle tracks, their delays and outside subtitle files chosen for this film; "done" –
+when it was seen to the end (its next episode is then offered on "Continue watching").
 """
 from __future__ import annotations
 
@@ -109,10 +112,16 @@ class PlayerMemory:
             if pos < START_GRACE or pos > dur - end_margin(dur):
                 if e.pop("pos", None) is not None:
                     self.dirty = True
+                if pos >= START_GRACE:
+                    e["done"] = time.time()
+                    self.dirty = True
             elif abs(e.get("pos", -99) - pos) >= 1:
                 e["pos"] = round(pos, 1)
+                e.pop("done", None)
                 self.dirty = True
             e["dur"], e["at"] = round(dur, 1), time.time()
+            if "://" not in src and key_for(src) != src:         # (Windows: the key is in small letters, the file's name isn't)
+                e["path"] = os.path.abspath(src)
             if name:
                 e["name"] = str(name)[:300]
             self._trim()
@@ -134,10 +143,58 @@ class PlayerMemory:
             if e and e.pop("pos", None) is not None:
                 self.dirty = True
 
+    # ------------------------------------------------------------ Phase 145b: continue watching, tracks
+    def recent(self, most: int = 40) -> list[dict]:
+        """What was stopped in the middle (or seen to the end: "done"), the last one first:
+        [{"src", "pos", "dur", "name", "at", "done"}]."""
+        with self.lock:
+            out = [{"src": v.get("path") or k, "pos": float(v.get("pos") or 0.0), "dur": float(v.get("dur") or 0.0), "at": v.get("at", 0),
+                    "name": v.get("name") or os.path.basename(k), "done": bool(v.get("done"))}
+                   for k, v in self.data.items() if v.get("pos") or v.get("done")]
+        out.sort(key=lambda d: d["at"], reverse=True)
+        return out[:most]
+
+    def forget(self, src: str) -> None:
+        """Off the "Continue watching" page (its bookmarks and tracks stay)."""
+        with self.lock:
+            e = self._entry(src)
+            if e:
+                e.pop("pos", None)
+                e.pop("done", None)
+                self.dirty = True
+
+    def tracks(self, src: str) -> dict:
+        got = (self._entry(src) or {}).get("tracks")
+        return dict(got) if isinstance(got, dict) else {}
+
+    def set_tracks(self, src: str, choice: dict) -> None:
+        with self.lock:
+            e = self._entry(src, create=True)
+            if e is not None and e.get("tracks") != choice:
+                e["tracks"] = dict(choice)
+                e.setdefault("at", time.time())
+                self.dirty = True
+                self._trim()
+
+    def flag(self, src: str, name: str) -> bool:
+        return bool((self._entry(src) or {}).get(name))
+
+    def set_flag(self, src: str, name: str, on: bool) -> None:
+        with self.lock:
+            e = self._entry(src, create=on)
+            if e is not None and bool(e.get(name)) != on:
+                e.setdefault("at", time.time())
+                if on:
+                    e[name] = True
+                else:
+                    e.pop(name, None)
+                self.dirty = True
+
     def clear_positions(self) -> int:
         with self.lock:
             n = 0
             for e in self.data.values():
+                e.pop("done", None)
                 if e.pop("pos", None) is not None:
                     n += 1
             self.data = {k: v for k, v in self.data.items() if v.get("marks")}

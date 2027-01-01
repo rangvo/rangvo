@@ -438,7 +438,7 @@ def _chunk_options(tall: bool, o: dict) -> dict:
 
 def _caption_look(o: dict) -> dict:
     key = o.get("look") or "bold"
-    return dict(CAPTION_LOOKS.get(key, CAPTION_LOOKS["bold"])[1])
+    return {**CAPTION_LOOKS.get(key, CAPTION_LOOKS["bold"])[1], "safe": 1}      # (30 Dec: clear of the apps' buttons)
 
 
 def _music(p, chosen: list[str], exclude: set):
@@ -468,8 +468,8 @@ def _find_speech(mode, p, clip_ids, o, say, stop):
     c = _sound_clip(p, clip_ids[0])
     m = p.media_of(c)
     v = _picture_of(p, c)
-    say("Reading the sound…", 0.02)
-    audio = vsmart.read_sound(m.path, c.inp, c.dur)
+    say("Reading the sound…", 0.0)
+    audio = vsmart.read_sound(m.path, c.inp, c.dur, stop, lambda f: say(None, 0.05 * f))
     tall = (mode == "short") or p.height > p.width
     cut_quiet = mode != "captions" and o.get("quiet", True)
     cut_fillers = mode != "captions" and o.get("fillers", True)
@@ -550,7 +550,7 @@ def _find_music(mode, p, clip_ids, o, say, stop):
     if mc.retimed():
         raise AutoError("The music is at another speed – set it back to 100 % first")
     say("Listening to the music…", 0.05)
-    audio = vsmart.read_sound(p.media_of(mc).path, mc.inp, mc.dur)
+    audio = vsmart.read_sound(p.media_of(mc).path, mc.inp, mc.dur, stop, lambda f: say(None, 0.05 + 0.4 * f))
     bpm, times, strength = beats(audio)
     n = int(o.get("every") or 4)
     grid = [mc.start + t for t in every_n(times, strength, n)]

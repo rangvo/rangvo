@@ -87,7 +87,7 @@ if errorlevel 1 (
 )
 
 rem video and gallery sites change often: these two are always brought up to date
-".venv\Scripts\python.exe" -m pip install --upgrade yt-dlp gallery-dl
+".venv\Scripts\python.exe" -m pip install --upgrade "yt-dlp[default]" gallery-dl
 
 echo.
 echo  Installing the handwriting reader for OCR ^(optional, about 60-90 MB, works offline^)...

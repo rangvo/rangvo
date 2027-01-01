@@ -1,6 +1,6 @@
 """Phase 74 – feature packs: the app split by what a person wants to do, not by technology.
 
-* **Packs** (PACKS): Core (always), Downloader, Player, Reader, PDF Tools, Converter, Video editor, Screen recorder.
+* **Packs** (PACKS): Core (always), Downloader, Player, Reader, PDF Tools, Converter, Video editor.
   Each names its pages (the sidebar items), the Python modules it needs (checked with importlib's find_spec – nothing
   is imported), the pip packages that bring them, and the shared engines it needs (engines.py: installed once, used
   by every pack that needs them).
@@ -22,6 +22,7 @@ import os
 import sys
 from dataclasses import dataclass
 
+from . import extra_tab
 from .tools import app_root
 
 
@@ -48,8 +49,9 @@ PACKS: list[Pack] = [
          "archives", pages=("downloads", "grabber", "search"),
          modules=("yt_dlp", "py7zr", "pyzipper", "readability"), pip=("yt-dlp", "py7zr", "pyzipper",
                                                                       "readability-lxml", "gallery-dl"),
-         engines=("ffmpeg", "ytdlp"), optional_engines=("gallerydl",), optional_modules=("libtorrent",),
-         optional_pip=('libtorrent; python_version < "3.14"',), mb=140),
+         engines=("ffmpeg", "ytdlp"), optional_engines=("gallerydl", "deno"),        # (Phase 126: Deno, ejs)
+         optional_modules=("libtorrent", "yt_dlp_ejs"),
+         optional_pip=('libtorrent; python_version < "3.14"', "yt-dlp-ejs"), mb=140),
     Pack("player", "Player", "Videos and music, playlists, TV channels, casting to a TV",
          pages=("player",), modules=("mpv", "pychromecast"), pip=("mpv", "pychromecast"),
          engines=("mpv",), optional_engines=("ffmpeg",), mb=45),
@@ -65,21 +67,24 @@ PACKS: list[Pack] = [
          mb=180),
     Pack("converter", "Converter", "Convert, compress and resize many videos, songs and images at once",
          pages=("video", "images"), modules=("pillow_heif", "rawpy", "numpy"),
-         pip=("pillow-heif", "rawpy", "imageio-ffmpeg"), engines=("ffmpeg",), mb=150),
+         pip=("pillow-heif", "rawpy", "imageio-ffmpeg"), engines=("ffmpeg",), optional_engines=("photo",),
+         mb=150),                                                       # (Phase 113: the photo enhancer's models)
     Pack("editor", "Video editor", "The multi-track video editor: cut, mix sound, titles, subtitles, colour, export",
          pages=("video",), modules=("av", "numpy", "cv2"), pip=("av", "opencv-python-headless"),
          engines=("ffmpeg",), optional_engines=("voice",), optional_modules=("faster_whisper",),
          optional_pip=("faster-whisper",), mb=260),
-    Pack("recorder", "Screen recorder", "Record the screen, an area or a window, with sound and webcam",
-         pages=("recorder",), engines=("ffmpeg",), mb=110),
 ]
+_TAB = extra_tab.tab()                                    # (31 Dec 2026: a page only some copies have)
+if _TAB:
+    PACKS.append(Pack(_TAB.PACK["id"], _TAB.PACK["name"], _TAB.PACK["about"], pages=_TAB.PACK["pages"], engines=_TAB.PACK["engines"],
+                      mb=_TAB.PACK["mb"]))
 BY_ID = {p.id: p for p in PACKS}
 ALL = [p.id for p in PACKS]
 
 PRESETS: dict[str, tuple[str, tuple]] = {
     "reader_pdf": ("Reader & PDF", ("core", "reader", "pdf")),
     "media": ("Media", ("core", "downloader", "player", "converter")),
-    "creator": ("Creator", ("core", "downloader", "player", "converter", "editor", "recorder")),
+    "creator": ("Creator", ("core", "downloader", "player", "converter", "editor", *([_TAB.PACK["id"]] if _TAB else []))),
     "everything": ("Everything", tuple(ALL)),
 }
 
@@ -283,13 +288,26 @@ def _dist_size(dist: str) -> int:
         d = metadata.distribution(dist)
     except Exception:  # noqa: BLE001
         return 0
-    total = 0
-    for f in d.files or []:
+    import time
+    total, folder = 0, str(d.locate_file(""))
+    for n, f in enumerate(d.files or []):
+        if n % 25 == 24:
+            time.sleep(0.001)                        # (Phase 140: tens of thousands of files – the window goes first)
         try:
-            total += os.path.getsize(d.locate_file(f))
+            total += os.path.getsize(os.path.join(folder, *f.parts))
         except OSError:
             pass
     return total
+
+
+_PROGRAM = "The program (every pack's code)"
+
+
+def disk_names() -> list[tuple[str, str, None]]:
+    """The rows of disk_use() before their sizes are known (at once: no file is looked at)."""
+    from . import engines
+    return [(n, "pack", None) for n in ([p.name for p in PACKS] if can_pip() else [_PROGRAM])] + \
+        [(info.name, "engine", None) for info in engines.ENGINES.values()]
 
 
 def disk_use(settings=None) -> list[tuple[str, str, int]]:
@@ -310,7 +328,7 @@ def disk_use(settings=None) -> list[tuple[str, str, int]]:
             rows.append((p.name, "pack", size))
     else:
         own = _folder(app_root()) - _folder(engines.store_dir()) - _folder(engines.bin_dir())
-        rows.append(("The program (every pack's code)", "pack", max(0, own)))
+        rows.append((_PROGRAM, "pack", max(0, own)))
     for eid, info in engines.ENGINES.items():
         try:
             st = engines.status(eid)

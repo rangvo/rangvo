@@ -26,7 +26,9 @@ if not os.environ.get("UDP_DATA_DIR"):
 # (tests/test_phase92.py turns them on where they are tested)
 os.environ.setdefault("UDP_NO_IDLE_BUILD", "1")
 os.environ.setdefault("UDP_NO_FREEZE_WATCH", "1")
+os.environ.setdefault("UDP_SEARCH_WAITS", "1")             # (Phase 140: scans are searched at once; test_phase140 turns it on)
 os.environ.setdefault("UDP_NO_WELCOME", "1")               # (Phase 93: the first-run card waits for a click)
+os.environ.setdefault("UDP_LAYERS_SHOWN", "1")             # (31 Dec 2026: "On this page" is closed at first; most tests read its rows)
 os.environ.setdefault("UDP_SCAN_REST", "0")                # (Phase 95: no rest between the tests' pretend scans)
 os.environ.setdefault("UDP_NO_WEB_SEARCH", "1")            # (Phase 105: DuckDuckGo is never asked by the tests)
 # Phase 109.4: no Rangvo icon or message in the owner's tray from a test, and the tests' private channel and

@@ -8,7 +8,7 @@ have to remember which page a tool lives on.
 `file_actions(path)` returns the verbs that fit a file; `add_file_actions(menu, open_fn, path, …)` puts them on a
 QMenu. `open_fn(path, where)` is the surface's own router call – the Downloads list emits a signal, the Library
 emits one too, both wired to `open_file_in_app`. The `where` strings are exactly that method's vocabulary:
-"player", "edit" (video editor), "library", "pdf:edit", "pdf:ocr", "images", and anything else → the converter.
+"player", "edit" (Quick edit), "editor", "library", "pdf:edit", "pdf:ocr", "images", and anything else → the converter.
 """
 from __future__ import annotations
 
@@ -35,7 +35,8 @@ def file_actions(path: str) -> list[tuple[str, str, str]]:
     if ext in video | music:
         out.append(("Play", "play-circle-outline", "player"))
     if ext in video:
-        out.append(("Edit video…", "movie-edit-outline", "edit"))
+        out.append(("Edit video…", "wand-sparkles", "edit"))                      # (Phase 140: Quick edit)
+        out.append(("Open in the Editor", "movie-open-edit-outline", "editor"))
     if ext in music:
         out.append(("Convert audio…", "music-note-outline", "convert"))
     if ext in TAG_EXTS:
@@ -48,6 +49,8 @@ def file_actions(path: str) -> list[tuple[str, str, str]]:
         out.append(("Convert to EPUB / text…", "book-arrow-right-outline", "ebook"))   # Phase 44
     elif ext in IMAGE_INPUT_EXTS:
         out.append(("Edit / convert image…", "image-edit-outline", "images"))
+        out.append(("Crop, text, tables on the page…", "crop", "pdf:edit"))       # (30 Dec 2026)
+        out.append(("Enhance the photo…", "auto-fix", "images:enhance"))
         out.append(("Make searchable (OCR)", "text-recognition", "pdf:ocr"))
     elif ext in _EBOOK:
         out.append(("Convert e-book format…", "book-sync-outline", "ebook"))        # Phase 44

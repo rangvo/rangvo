@@ -29,6 +29,7 @@ from dataclasses import asdict
 
 from . import vedit as ve
 from .tools import ffmpeg_exe
+from .vkeep import into_place
 
 log = logging.getLogger(__name__)
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -41,6 +42,7 @@ CACHE_HEIGHT = 720                         # render cache: pictures this tall at
 CACHE_LIMIT = 6 * 1024 ** 3                # render cache: the oldest files go when it is bigger than this
 CACHE_VERSION = 1                          # (changes when the way parts are painted changes)
 HW_PREFERRED = ("d3d11va", "cuda", "dxva2", "qsv", "videotoolbox", "vaapi")
+READ_BLOCK = 256 * 1024                    # (Phase 137) read from the file in pieces of this size
 HW = ""                                    # graphics-card decoding in use ("" = the processor)
 
 
@@ -50,12 +52,13 @@ class Stopped(Exception):
 
 def _spawn(cmd: list[str], **kw):
     """subprocess.Popen without a console window, the garbage collector off while the child starts (decoders may
-    be open in this process – see tools.popen)."""
+    be open in this process – see tools.popen). Phase 137: below everything else in priority – a proxy or a render being
+    made never makes the playing picture stumble."""
     import gc
     was = gc.isenabled()
     gc.disable()
     try:
-        return subprocess.Popen(cmd, creationflags=NO_WINDOW, **kw)
+        return subprocess.Popen(cmd, creationflags=NO_WINDOW | (0x00004000 if os.name == "nt" else 0), **kw)
     finally:
         if was:
             gc.enable()
@@ -171,7 +174,7 @@ def make_proxy(m: ve.Media, height: int, progress=None, stop=None) -> str:
                      "-vf", f"scale={w}:{h}:flags=bicubic,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
                      "-crf", "26", "-g", "12", "-bf", "0", "-fps_mode", "passthrough", "-movflags", "+faststart",
                      tmp], m.duration, progress, stop)
-        os.replace(tmp, out)
+        into_place(tmp, out)
     finally:
         if os.path.exists(tmp):
             try:
@@ -190,6 +193,7 @@ def delete_proxy(path: str) -> int:
     except OSError:
         return 0
     d = proxy_dir()
+    _let_go(d)
     for f in os.listdir(d) if os.path.isdir(d) else []:
         if f.startswith(ident + "_"):
             try:
@@ -218,6 +222,7 @@ def clear_folder(d: str) -> int:
     freed = 0
     if not os.path.isdir(d):
         return 0
+    _let_go(d)
     for f in os.listdir(d):
         p = os.path.join(d, f)
         try:
@@ -228,6 +233,13 @@ def clear_folder(d: str) -> int:
             pass
     _have.clear()
     return freed
+
+
+def _let_go(folder: str) -> None:
+    """Phase 137: nobody in Rangvo (the monitor, a painter) keeps a file in this folder open – Windows doesn't delete an
+    open file (deleting a proxy or the cache said "0 deleted")."""
+    from . import vcomp
+    vcomp.release(folder)
 
 
 def human(n: int) -> str:
@@ -276,8 +288,13 @@ def _media_sig(m: ve.Media) -> dict:
     return d
 
 
-def _contributes(p: ve.Project, c: ve.Clip, a: float, b: float) -> bool:
+def _contributes(p: ve.Project, c: ve.Clip, a: float, b: float, longest: float | None = None) -> bool:
     pre = float(c.trans.get("dur", 0.0)) if c.trans else 0.0
+    if longest is not None:                          # (Phase 137: the clip after is looked for only where it matters)
+        if c.start - pre >= b + 1e-6 or c.end + longest <= a - 1e-6:
+            return False
+        if c.end > a - 1e-6:
+            return True
     nxt = p.next_adjacent(c)
     post = float(nxt.trans.get("dur", 0.0)) if nxt is not None and nxt.trans else 0.0
     return c.start - pre < b + 1e-6 and c.end + post > a - 1e-6
@@ -289,8 +306,10 @@ def seg_key(p: ve.Project, i: int) -> str:
     a, b, k0, n = seg_span(p, i)
     tracks = [(t.id, t.muted) for t in p.tracks_of("video")]
     clips = []
+    shown = {t.id for t in p.tracks if t.kind == "video" and not t.muted}
+    longest = max((float(c.trans.get("dur", 0.0)) for c in p.clips if c.trans), default=0.0)
     for c in p.clips:
-        if p.track(c.track).kind != "video" or p.track(c.track).muted or not _contributes(p, c, a, b):
+        if c.track not in shown or not _contributes(p, c, a, b, longest):
             continue
         cd = asdict(c)
         cd.pop("id", None)
@@ -298,12 +317,13 @@ def seg_key(p: ve.Project, i: int) -> str:
         cd.pop("gain_db", None)
         for k in ("pan", "channels", "afx", "vol_keys", "fade_in", "fade_out", "keep_pitch"):
             cd.pop(k, None)                          # (sound only – they don't change the picture)
-        lut = (c.grade or {}).get("lut")
-        if lut:
+        cd.pop("look_group", None)
+        cd["grade"] = g = p.grade_of(c)              # (with its group's and the film's colour)
+        for lut in [x["lut"] for x in g.get("steps") or [g] if x.get("lut")]:
             try:
-                cd["lut_file"] = [os.path.getsize(lut), os.stat(lut).st_mtime_ns]
+                cd["lut_file"] = [*cd.get("lut_file", []), os.path.getsize(lut), os.stat(lut).st_mtime_ns]
             except OSError:
-                cd["lut_file"] = None
+                cd["lut_file"] = [*cd.get("lut_file", []), None]
         cd["media"] = _media_sig(p.media_of(c))
         clips.append(cd)
     clips.sort(key=lambda d: (d["track"], d["start"]))
@@ -343,6 +363,9 @@ def render_segments(p: ve.Project, idxs: list[int], stop=None, progress=None) ->
             todo.append(i)
     if not todo:
         return 0
+    from . import vhelper
+    if vhelper.enabled():                                    # (Phase 137: a decoder's crash doesn't reach Rangvo)
+        return vhelper.run_job("render_segments", {"p": p, "idxs": todo}, stop, progress)
     os.makedirs(render_dir(), exist_ok=True)
     w, h = cache_size(p)
     comp = vcomp.Compositor()
@@ -380,7 +403,7 @@ def render_segments(p: ve.Project, idxs: list[int], stop=None, progress=None) ->
                     proc.kill()
                     proc.wait()
                 if ok:
-                    os.replace(tmp, out)
+                    into_place(tmp, out)
                     made += 1
                 elif os.path.exists(tmp):
                     try:
@@ -408,6 +431,8 @@ def trim_cache(limit: int = CACHE_LIMIT) -> int:
             pass
     total = sum(s for _t, s, _p in files)
     freed = 0
+    if total > limit:
+        _let_go(d)
     for _t, size, path in sorted(files):
         if total <= limit:
             break
@@ -437,6 +462,14 @@ _probe: dict = {}
 def hw_probe(sample: str | None = None) -> str:
     """The first device type that really decodes on this PC ("" = none) – tried on a small H.264 video."""
     if "result" in _probe:
+        return _probe["result"]
+    from . import vhelper
+    if vhelper.enabled() and sample is None:                 # (Phase 137: a graphics driver can crash too)
+        try:
+            _probe["result"] = vhelper.run_job("hw_probe", {})
+        except Exception as e:  # noqa: BLE001
+            log.info("hw probe: %s", e)
+            _probe["result"] = ""
         return _probe["result"]
     types = hw_types()
     found = ""
@@ -478,6 +511,50 @@ def hw_probe(sample: str | None = None) -> str:
                     pass
     _probe["result"] = found
     return found
+
+
+def shared_file(path: str):
+    """The file opened for reading so that it can still be moved, renamed or deleted meanwhile (Phase 137). FFmpeg opens
+    files without that permission, and Windows then refuses: "the file is in use"."""
+    if os.name != "nt":
+        return os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE)
+    full = os.path.abspath(path)
+    if len(full) > 240 and not full.startswith("\\\\"):
+        full = "\\\\?\\" + full
+    # GENERIC_READ, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    h = k32.CreateFileW(full, 0x80000000, 0x7, None, 3, 0x80, None)
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb", buffering=0)
+
+
+def open_shared(path: str, safe: bool = False):
+    """(the video, the file it reads from) – the file stays free to be moved or deleted (Phase 137), decoded with the
+    graphics card when that is switched on. safe: the plainest way, for a file that has crashed a decoder."""
+    import av
+    f = None
+    try:
+        f = shared_file(path)
+        if HW and not safe:
+            try:
+                from av.codec.hwaccel import HWAccel
+                return av.open(f, hwaccel=HWAccel(HW, allow_software_fallback=True), buffer_size=READ_BLOCK), f
+            except Exception as e:  # noqa: BLE001
+                log.debug("hw open %s: %s", HW, e)
+                f.seek(0)
+        return av.open(f, buffer_size=READ_BLOCK), f
+    except Exception as e:  # noqa: BLE001  (a kind of file FFmpeg must open itself – by its name, as before)
+        log.debug("shared open: %s", e)
+        if f is not None:
+            f.close()
+    return (av.open(path) if safe else open_video(path)), None
 
 
 def open_video(path: str):

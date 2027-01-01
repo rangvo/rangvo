@@ -230,8 +230,9 @@ def test_comment_tool(app, tmp_path, monkeypatch):  # noqa: F811
     pump(app, 0.2)
     assert rv.author.text() == "Tanmoy"
     rv.set_mode("highlight")
-    assert rv.view.canvas.mode == "draw" and rv.buttons["highlight"].isChecked()
-    rv._drawn(fitz.Rect(70, 85, 300, 105))
+    # (30 Dec 2026, corrected: marks follow the lines of the text, no box any more)
+    assert rv.view.canvas.mode == "words" and rv.buttons["highlight"].isChecked()
+    rv._words_drawn(rv._words_of(fitz.Point(72, 95), fitz.Point(300, 95)))
     monkeypatch.setattr(spell_ui, "ask_text", lambda *a, **k: ("Look here", True))   # (Phase 91: spelling)
     rv.set_mode("note")
     rv._clicked(420, 95)

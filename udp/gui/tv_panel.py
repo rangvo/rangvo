@@ -14,13 +14,18 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QDialogButtonBo
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QMessageBox, QRadioButton, QToolButton, QVBoxLayout, QWidget)
 
-from .. import iptv
+from .. import iptv, iptv_more
 from ..config import Settings
 from . import theme
 from .bridge import run_in_thread, ui
+from .tv_plans import PlansDialog, RecordDialog, TvPlanner
 
 ALL, FAVS, RECENT = "__all__", "__favs__", "__recent__"
 MAX_RECENT = 30
+KINDS = (("television", "Channels", "live"), ("movie-open-outline", "Films", "film"), ("television-classic", "Series", "series"),
+         ("radio", "Radio", "radio"))
+MOST = 4000                                    # films shown at once (the search looks through all of them)
+LANGUAGES = ("Bengali", "Hindi", "English")    # radio: asked for first
 FREE_LIST_HINT = "https://iptv-org.github.io/iptv/countries/in.m3u"
 
 
@@ -116,6 +121,8 @@ class SourceDialog(QDialog):
 class TvPanel(QWidget):
     play = Signal(object)                 # Channel picked
     reconnect = Signal(object)            # the same Channel again after its stream dropped
+    play_film = Signal(object)            # Phase 145b: a film, an episode or something from the archive
+    said = Signal(str)
     stop_requested = Signal()             # the playing channel's source was removed / changed
 
     def __init__(self, settings: Settings, parent=None):
@@ -135,7 +142,28 @@ class TvPanel(QWidget):
         self._closed = False
         self._retries = 0
         self._last_retry = 0.0
+        # Phase 145b: films, series and radio beside the channels; the guide by the hour; reminders and recordings
+        self._pool: dict[str, list[iptv.Channel]] = {"film": [], "series": [], "radio": []}
+        self._asked: dict[str, tuple] = {}       # kind -> what was asked for last
+        self._series: iptv.Channel | None = None
+        self._eps: list[iptv.Channel] = []
+        self._playing_eps: list[iptv.Channel] = []
+        self._before: iptv.Channel | None = None
+        self._last_live: iptv.Channel | None = None
+        self._countries: list[tuple[str, str]] = []
+        self._guide_win = None
+        self.planner = TvPlanner(self)
+        self.planner.said.connect(self.said)
+        self.planner.watch.connect(self.watch)
 
+        self.kind = QComboBox()
+        for icon, words, k in KINDS:
+            self.kind.addItem(theme.icon(icon), words, k)
+        self.kind.setToolTip("What to show")
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.guide_b = QToolButton(icon=theme.icon("television-guide"))
+        self.guide_b.setToolTip("TV guide (E)")
+        self.guide_b.clicked.connect(self.show_guide)
         self.source = QComboBox()
         self.source.setToolTip("Which source to show")
         self.source.currentIndexChanged.connect(self._fill)
@@ -149,19 +177,22 @@ class TvPanel(QWidget):
         mm.addAction(theme.icon("delete-outline"), "Remove this source", self._remove_source)
         mm.addSeparator()
         mm.addAction(theme.icon("refresh"), "Refresh channels and TV guide now", lambda: self.reload(force=True))
+        mm.addSeparator()
+        mm.addAction(theme.icon("record-rec"), "Recordings and reminders…", self.show_plans)
         more.setMenu(mm)
         more.setPopupMode(QToolButton.InstantPopup)
         top = QHBoxLayout()
         top.addWidget(self.source, 1)
+        top.addWidget(self.guide_b)
         top.addWidget(add)
         top.addWidget(more)
         self.group = QComboBox()
-        self.group.currentIndexChanged.connect(self._fill)
+        self.group.currentIndexChanged.connect(self._group_changed)
         self.search = QLineEdit(placeholderText="Search channels…")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda: self._search_timer.start())
         self._search_timer = QTimer(self, singleShot=True, interval=250)
-        self._search_timer.timeout.connect(self._fill)
+        self._search_timer.timeout.connect(self._search_now)
         self.list = QListWidget()
         self.list.setIconSize(QSize(34, 34))
         self.list.setUniformItemSizes(True)
@@ -177,7 +208,10 @@ class TvPanel(QWidget):
         self.status = QLabel("", objectName="hint", wordWrap=True)
         lay = QVBoxLayout(self)
         lay.addLayout(top)
-        lay.addWidget(self.group)
+        kinds = QHBoxLayout()
+        kinds.addWidget(self.kind)
+        kinds.addWidget(self.group, 1)
+        lay.addLayout(kinds)
         lay.addWidget(self.search)
         lay.addWidget(self.list, 1)
         lay.addWidget(self.info)
@@ -302,9 +336,12 @@ class TvPanel(QWidget):
             return
         self.channels, self.errors, guides = res
         self._last_load = time.time()
-        self._fill_groups()
-        self._fill()
-        self._status()
+        if self._k() == "live":
+            self._fill_groups()
+            self._fill()
+            self._status()
+        if self._guide_win is not None:
+            self._guide_win.fill()
         if guides:
             settings = self.s
 
@@ -322,9 +359,12 @@ class TvPanel(QWidget):
 
     def _guide_loaded(self, guide):
         self.guide = guide
-        self._refresh_texts()
-        self._show_info(self.list.currentRow())
-        self._status()
+        if self._k() == "live":
+            self._refresh_texts()
+            self._show_info(self.list.currentRow())
+            self._status()
+        if self._guide_win is not None:
+            self._guide_win.fill()
 
     def _status(self):
         n = len(self.channels)
@@ -344,18 +384,24 @@ class TvPanel(QWidget):
         cur = self.group.currentData()
         self.group.blockSignals(True)
         self.group.clear()
-        self.group.addItem(theme.icon("television"), "All channels", ALL)
-        self.group.addItem(theme.icon("star"), "Favourites", FAVS)
-        self.group.addItem(theme.icon("history"), "Recently watched", RECENT)
-        for g in sorted({c.group for c in self.channels if c.group}, key=str.lower):
-            self.group.addItem(g, g)
+        for icon, words, data in self.group_choices(self._k()):
+            self.group.addItem(theme.icon(icon), words, data) if icon else self.group.addItem(words, data)
         self.group.setCurrentIndex(max(0, self.group.findData(cur)))
         self.group.blockSignals(False)
 
     def _filtered(self) -> list[iptv.Channel]:
         src, grp = self.source.currentData(), self.group.currentData()
-        q = self.search.text().strip().lower()
-        chans = self.channels
+        q, kind = self.search.text().strip().lower(), self._k()
+        if kind == "series" and self._series is not None:                   # (the episodes of one series)
+            back = iptv.Channel(name="‹ All series", url="", kind="back", group=self._series.name)
+            return [back] + [c for c in self._eps if q in c.name.lower()]
+        chans = self.channels if kind == "live" else self._pool[kind]
+        if kind == "radio":
+            if grp in (FAVS, RECENT):
+                order = {k: i for i, k in enumerate(self.s.iptv_favorites if grp == FAVS else self.s.iptv_recent)}
+                chans = sorted((c for c in iptv_more.radio_kept() if c.key in order), key=lambda c: order[c.key])
+                return [c for c in chans if q in c.name.lower()] if q else chans
+            return chans                                                    # (the search was the server's)
         if src not in (None, ALL):
             chans = [c for c in chans if c.source == src]
         if grp == FAVS:
@@ -372,6 +418,10 @@ class TvPanel(QWidget):
 
     def _fill(self):
         self.shown = self._filtered()
+        cut = len(self.shown) if self._k() in ("film", "series") else 0
+        if cut > MOST:
+            self.shown = self.shown[:MOST]
+            self.status.setText(f"The first {MOST:,} of {cut:,} are shown – choose a group or search for the others")
         self.list.setUpdatesEnabled(False)
         self.list.clear()
         favs = set(self.s.iptv_favorites)
@@ -387,6 +437,8 @@ class TvPanel(QWidget):
     def _text(self, c: iptv.Channel, favs=None) -> str:
         favs = set(self.s.iptv_favorites) if favs is None else favs
         star = "★ " if c.key in favs else ""
+        if c.kind != "live":
+            return f"{star}{c.name}" + (f"\n{c.group}" if c.group else "")
         cur, _n = iptv.now_next(self.guide, c) if self.guide else (None, None)
         return f"{star}{c.name}" + (f"\n{cur.title}" if cur else (f"\n{c.group}" if c.group else ""))
 
@@ -408,9 +460,11 @@ class TvPanel(QWidget):
             lines.append(f"Now {iptv.fmt_clock(cur.start)}–{iptv.fmt_clock(cur.stop)}: <b>{_esc(cur.title)}</b>")
             if cur.desc:
                 lines.append(_esc(cur.desc[:220]) + ("…" if len(cur.desc) > 220 else ""))
+        if c.catchup:
+            lines.append(f"Catch-up, {c.catchup_days:g} day{'s' if c.catchup_days != 1 else ''} back: in the TV guide")
         if nxt:
             lines.append(f"Next {iptv.fmt_clock(nxt.start)}: {_esc(nxt.title)}")
-        if not cur and not nxt and self.guide:
+        if not cur and not nxt and self.guide and c.kind == "live":
             lines.append("No TV guide for this channel")
         self.info.setText("<br>".join(lines))
 
@@ -484,10 +538,26 @@ class TvPanel(QWidget):
 
     # ---------------------------------------------------------------- playing
     def play_row(self, row: int):
-        if 0 <= row < len(self.shown):
-            self.play_channel(self.shown[row])
+        if not 0 <= row < len(self.shown):
+            return
+        c = self.shown[row]
+        if c.kind == "back":
+            self._series, self._eps = None, []
+            self._fill()
+        elif c.kind == "series":
+            self._open_series(c)
+        elif c.kind in ("film", "episode"):
+            self._playing_eps = list(self._eps) if c.kind == "episode" else []
+            self.play_film.emit(c)
+        else:
+            self.play_channel(c)
 
     def play_channel(self, c: iptv.Channel):
+        if self._last_live is not None and self._last_live.key != c.key:
+            self._before = self._last_live
+        self._last_live = c
+        if c.kind == "radio":
+            iptv_more.keep_radio(c)
         self.current, self.playing_url, self._retries = c, c.url, 0
         self.s.iptv_recent = ([c.key] + [k for k in self.s.iptv_recent if k != c.key])[:MAX_RECENT]
         self._mark_playing()
@@ -504,6 +574,12 @@ class TvPanel(QWidget):
 
     def step(self, d: int):
         """Channel up / down within the list as it is shown."""
+        if any(c.kind not in ("live", "radio") for c in self.shown):          # (films are in the list: through the channels)
+            chans = self.live_channels()
+            i = next((i for i, c in enumerate(chans) if c.url == self.playing_url), -1)
+            if chans:
+                self.play_channel(chans[(i + d) % len(chans)])
+            return
         if not self.shown:
             return
         idx = next((i for i, c in enumerate(self.shown) if c.url == self.playing_url), -1)
@@ -534,9 +610,21 @@ class TvPanel(QWidget):
         if not (0 <= row < len(self.shown)):
             return
         c = self.shown[row]
+        if c.kind == "back":
+            return
         fav = c.key in self.s.iptv_favorites
         m = QMenu(self)
-        m.addAction(theme.icon("play"), "Watch", lambda: self.play_row(row))
+        m.addAction(theme.icon("play"), "Listen" if c.kind == "radio" else "Open" if c.kind == "series" else "Watch",
+                    lambda: self.play_row(row))
+        if c.kind in ("live", "radio"):
+            rm = m.addMenu(theme.icon("record-rec"), "Record")
+            for n in (30, 60, 120, 180):
+                rm.addAction(f"From now, {n} minutes" if n < 60 else f"From now, {n // 60} hour{'s' if n > 60 else ''}",
+                             lambda n=n: self.planner.record(c, "", time.time(), time.time() + n * 60 - 180))
+            rm.addAction("At a time…", lambda: self._record_at(c))
+        if c.kind == "series":
+            m.exec(self.list.viewport().mapToGlobal(pos))
+            return
         m.addAction(theme.icon("star-outline" if fav else "star"), "Remove from favourites" if fav else
                     "Add to favourites", lambda: self.toggle_favorite(c))
         m.addAction(theme.icon("content-copy"), "Copy stream link",
@@ -548,14 +636,220 @@ class TvPanel(QWidget):
             self.s.iptv_favorites.remove(c.key)
         else:
             self.s.iptv_favorites.append(c.key)
+            if c.kind == "radio":
+                iptv_more.keep_radio(c)
         self._save()
         if self.group.currentData() == FAVS:
             self._fill()
         else:
             self._refresh_texts()
 
+    # ---------------------------------------------------------------- Phase 145b: films, series, radio
+    def _k(self) -> str:
+        return self.kind.currentData()
+
+    def group_choices(self, kind: str = "live") -> list[tuple[str, str, str]]:
+        """[(icon, words, data)] for the group list – also for the guide."""
+        first = [("star", "Favourites", FAVS), ("history", "Recently listened" if kind == "radio" else "Recently watched", RECENT)]
+        if kind == "radio":
+            return [("radio", "Most heard", ALL)] + first + [("", f"In {x}", f"lang:{x.lower()}") for x in LANGUAGES] + \
+                [("", n, f"land:{c}") for n, c in self._countries]
+        names = {"live": ("television", "All channels"), "film": ("movie-open-outline", "All films"),
+                 "series": ("television-classic", "All series")}[kind]
+        pool = self.channels if kind == "live" else self._pool[kind]
+        return [(*names, ALL)] + (first if kind == "live" else first[:1]) + \
+            [("", g, g) for g in sorted({c.group for c in pool if c.group}, key=str.lower)]
+
+    def live_channels(self, group: str | None = None) -> list[iptv.Channel]:
+        """The channels of a group, whatever the list shows now."""
+        src = self.source.currentData()
+        chans = [c for c in self.channels if src in (None, ALL) or c.source == src]
+        if group == FAVS:
+            favs = set(self.s.iptv_favorites)
+            return [c for c in chans if c.key in favs]
+        if group == RECENT:
+            order = {k: i for i, k in enumerate(self.s.iptv_recent)}
+            return sorted((c for c in chans if c.key in order), key=lambda c: order[c.key])
+        return [c for c in chans if group in (None, ALL) or c.group == group]
+
+    def find(self, key: str) -> iptv.Channel | None:
+        return next((c for c in self.channels if c.key == key), None) or next((c for c in iptv_more.radio_kept() if c.key == key), None)
+
+    def _kind_changed(self, *_a) -> None:
+        self._series, self._eps = None, []
+        self.source.setEnabled(self._k() != "radio")
+        self.search.setPlaceholderText({"live": "Search channels…", "film": "Search films…", "series": "Search series…",
+                                        "radio": "Search stations all over the world…"}[self._k()])
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self._fill_groups()
+        self.group.blockSignals(True)
+        self.group.setCurrentIndex(0)
+        self.group.blockSignals(False)
+        self._fill()
+        self.info.setText("")
+        self._status() if self._k() == "live" and self.s.iptv_sources else self._ask_for()
+        if self._k() == "live" and not self.s.iptv_sources:
+            self._empty_hint()
+
+    def _group_changed(self, *_a) -> None:
+        self._fill()
+        if self._k() == "radio":
+            self._ask_for()
+
+    def _search_now(self) -> None:
+        self._fill()
+        if self._k() == "radio":
+            self._ask_for()
+
+    def _ask_for(self) -> None:
+        """Get what the list shows now, unless it is here."""
+        kind, settings = self._k(), self.s
+        if kind == "radio":
+            grp, words = str(self.group.currentData() or ALL), self.search.text().strip()
+            if grp in (FAVS, RECENT):
+                self.status.setText("")
+                return
+            want = (grp, words)
+        elif kind in ("film", "series"):
+            srcs = [dict(x) for x in settings.iptv_sources if x.get("kind") == "xtream"]
+            if not srcs:
+                self.status.setText("Films and series come with an Xtream Codes login. Press ＋ to add yours – playlists have only channels.")
+                return
+            want = tuple(iptv.source_id(x) for x in srcs)
+        else:
+            return
+        if self._asked.get(kind) == want:
+            return
+        self._asked[kind] = want
+        self.status.setText("Loading…")
+
+        def work():
+            errors: list[str] = []
+            with _client(settings) as c:
+                if kind == "radio":
+                    lands = self._countries or iptv_more.radio_countries(c)
+                    grp, words = want
+                    return iptv_more.radio(c, words, grp[5:] if grp.startswith("land:") else "",
+                                           grp[5:] if grp.startswith("lang:") else ""), errors, lands
+                got = []
+                for src in srcs:
+                    try:
+                        got += iptv_more.films(c, src, kind)
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(f"{src.get('name')}: {e}")
+                return got, errors, []
+
+        def there(res):
+            got, errors, lands = res
+            if self._closed or self._asked.get(kind) != want:
+                return
+            self._pool[kind] = got
+            fresh = bool(lands) and not self._countries
+            self._countries = self._countries or lands
+            if errors and not got:
+                self._asked.pop(kind, None)                                  # (asked again the next time)
+            if self._k() != kind:
+                return
+            if kind != "radio" or fresh:
+                self._fill_groups()
+            self.status.setText(f"{len(got):,} " + {"film": "films", "series": "series", "radio": "stations · free list: radio-browser.info"}[kind] +
+                                ("   ⚠ " + " · ".join(errors[-3:]) if errors else ""))
+            self._fill()
+
+        def failed(e):
+            self._asked.pop(kind, None)
+            if self._k() == kind:
+                self.status.setText(str(e))
+        run_in_thread(work, there, failed)
+
+    def _open_series(self, c: iptv.Channel) -> None:
+        src = next((dict(x) for x in self.s.iptv_sources if x.get("name") == c.source), None)
+        if src is None:
+            return
+        self.status.setText("Loading the episodes…")
+        settings = self.s
+
+        def work():
+            with _client(settings) as cl:
+                return iptv_more.episodes(cl, src, c)
+
+        def there(eps):
+            if self._closed or self._k() != "series":
+                return
+            self._series, self._eps = c, eps
+            self.search.blockSignals(True)
+            self.search.clear()
+            self.search.blockSignals(False)
+            self._fill()
+            self.status.setText(f"{c.name}: {len(eps)} episodes")
+        run_in_thread(work, there, lambda e: self.status.setText(str(e)))
+
+    def next_episode(self, c: iptv.Channel) -> iptv.Channel | None:
+        i = next((i for i, x in enumerate(self._playing_eps) if x.num == c.num), -1)
+        return self._playing_eps[i + 1] if 0 <= i < len(self._playing_eps) - 1 else None
+
+    def by_memory(self, key: str, name: str) -> iptv.Channel | None:
+        """A provider's film the Player remembered: "rangvo-tv://source/film/12.mkv"."""
+        from urllib.parse import unquote
+        parts = key.partition("://")[2].split("/")
+        src = next((x for x in self.s.iptv_sources if x.get("kind") == "xtream" and
+                    x.get("name", "").casefold() == unquote(parts[0]).casefold()), None) if len(parts) == 3 else None
+        if src is None:
+            return None
+        num, _d, ext = parts[2].partition(".")
+        return iptv.Channel(name=name, url=iptv_more.film_url(src, parts[1], num, ext), source=src.get("name", ""), kind=parts[1], num=num)
+
+    # ---------------------------------------------------------------- guide, archive, plans
+    def show_guide(self) -> None:
+        from .tv_guide import TvGuide
+        if self._guide_win is None:
+            self._guide_win = TvGuide(self)
+        self._guide_win.show()
+        self._guide_win.raise_()
+        self._guide_win.activateWindow()
+
+    def show_plans(self) -> None:
+        d = PlansDialog(self.planner, self)
+        d.setAttribute(Qt.WA_DeleteOnClose)
+        d.show()
+
+    def _record_at(self, c: iptv.Channel) -> None:
+        d = RecordDialog(c, self)
+        if d.exec():
+            a, b = d.times()
+            self.planner.record(c, "", a, b)
+
+    def watch(self, c: iptv.Channel) -> None:
+        """From the guide or a reminder: the channel, with the Player in sight."""
+        win = self.window()
+        if hasattr(win, "show_page"):
+            win.show_page("player")
+        self.play_channel(c)
+
+    def catch_up(self, c: iptv.Channel, prog) -> None:
+        """What was on before, from its beginning."""
+        try:
+            url = iptv_more.catchup_url(c, prog.start, prog.stop)
+        except iptv.IptvError as e:
+            self.said.emit(str(e))
+            return
+        self.play_film.emit(iptv.Channel(name=f"{prog.title} – {c.name}, {iptv.fmt_clock(prog.start)}", url=url, source=c.source,
+                                         headers=c.headers, kind="archive"))
+
+    def last(self) -> bool:
+        """Back to the channel before this one (and again: back to this one)."""
+        if self._before is None:
+            return False
+        self.play_channel(self._before)
+        return True
+
     def shutdown(self):
         self._closed = True
+        self.planner.shutdown()
+        if self._guide_win is not None:
+            self._guide_win.close()
 
 
 def _esc(t: str) -> str:

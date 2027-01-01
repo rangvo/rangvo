@@ -60,14 +60,14 @@ def _tag(a, kind: str, author: str, text: str = "") -> None:
 
 
 # ------------------------------------------------------------------ comments
-def add_markup(page: fitz.Page, rect, kind: str, color, author: str = "", text: str = ""):
-    """Highlight / underline / strike-out / squiggly the words inside rect. None when there are no words there (a
-    scan without its text: make it searchable with OCR first)."""
-    rect = fitz.Rect(rect)
+def add_markup(page: fitz.Page, rect, kind: str, color, author: str = "", text: str = "", words=None):
+    """Highlight / underline / strike-out / squiggly the words inside rect – or exactly these `words` (30 Dec 2026).
+    None when there are no words there (a scan without its text: make it searchable with OCR first)."""
+    rect = fitz.Rect(rect) if rect is not None else None
     lines: dict = {}
-    for w in page.get_text("words"):
+    for w in page.get_text("words") if words is None else words:
         wr = fitz.Rect(w[:4])
-        if wr.intersects(rect) and (wr & rect).get_area() >= 0.3 * wr.get_area():
+        if words is not None or wr.intersects(rect) and (wr & rect).get_area() >= 0.3 * wr.get_area():
             key = (w[5], w[6])                       # (block, line): one band per line, not a box per word
             lines[key] = lines[key] | wr if key in lines else wr
     if not lines:
@@ -702,13 +702,18 @@ def set_properties(doc: fitz.Document, values: dict, layout: str = "", mode: str
         doc.set_pagemode(mode)
 
 
-def save(doc: fitz.Document, path: str, out: str | None = None, password: str = "") -> fitz.Document:
+def save(doc: fitz.Document, path: str, out: str | None = None, password: str = "", writer=None) -> fitz.Document:
     """Save into the same file: incrementally when the document was opened from that file (the original bytes stay,
     the changes are added – signatures made before stay valid); else a full save through a temporary file that
     replaces it (a document opened from memory – as PDF Tools open them – doesn't hold the file; one opened from the
     file is closed first and opened again, as Windows can't replace a file that is open). out: Save as (the
-    document stays the one open). Returns the document to go on with."""
-    from .pdf_tools import save as full_save
+    document stays the one open). writer (Phase 131): writes a big PDF away from the window. Returns the document to
+    go on with."""
+    from .pdf_tools import save as write_here
+
+    def full_save(d, to, **kw):
+        if not (writer and writer(d, to, False, kw.get("garbage", 3))):
+            write_here(d, to, **kw)
     target = out or path
     if target != path:
         full_save(doc, target, garbage=3, deflate=True)

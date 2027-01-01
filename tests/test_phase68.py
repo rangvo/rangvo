@@ -338,7 +338,7 @@ def test_arrow_keys_move_the_selection(app, settings, tmp_path):  # noqa: F811
     ed._nudge_timer.stop()
     ed._apply_nudge()
     [pic] = [o for o in pe.images(ed.session.doc, 0) if o.inline < 0]
-    assert fitz.Rect(pic.rect) == fitz.Rect(430, 301, 530, 401)
+    assert tuple(pic.rect) == pytest.approx((430, 301, 530, 401), abs=0.001)   # (30 Dec 2026: moved in place in the page)
     assert isinstance(ed.sel, pe.ImageItem) and fitz.Rect(ed.sel.rect) == fitz.Rect(pic.rect)
     # a text box moves with the arrow keys too (one undo step for the whole move)
     steps = ed.session.undo_steps()

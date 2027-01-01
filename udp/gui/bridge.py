@@ -15,6 +15,7 @@ class Bridge(QObject):
     convert_event = Signal(str, object)      # event, ConvertJob
     add_request = Signal(object)             # dict from browser extension / second instance
     grab_request = Signal(object)            # page url (str) or {url, cookies} for the grabber
+    take_request = Signal(object)            # Phase 142: the one thing pointed at in the browser (udp/take.py)
     show_window = Signal()
 
 

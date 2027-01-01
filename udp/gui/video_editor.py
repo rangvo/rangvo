@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QMimeData, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QShortcut, QColor, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
@@ -27,15 +27,16 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QApplicat
                                QToolButton, QVBoxLayout, QWidget)
 
 from .help_tips import moved_to_help  # Phase 88: the explanations live in Settings → Help & tips
-from .. import mpv_setup, paths
+from .steps import Stepwise
+from .. import mpv_setup, paths, vhelper
 from .. import vaudio
 from .. import vcache
 from .. import vcomp
 from .. import vedit as ve
-from .. import vauto, vexchange, vgrade, vsmart, vtemplates, vtitles
+from .. import vauto, vcaptions, vexchange, vgrade, vkeep, vsmart, vtake, vtemplates, vtitles
 from ..config import Settings
-from . import sound_studio as ss
-from . import ready, theme
+from . import sound_out, sound_studio as ss
+from . import drops, ready, theme
 from .bridge import init_ui_relay, run_in_thread, ui
 
 log = logging.getLogger(__name__)
@@ -43,14 +44,17 @@ MIME = "application/x-udp-media"
 MIME_TRANS = "application/x-udp-transition"      # (Phase 54: from the Transitions list)
 MIME_GEN = "application/x-udp-generator"         # (Phase 54: from the Titles list)
 PROJECT_FILTER = "Video projects (*.udpvideo);;All files (*)"
-MEDIA_FILTER = ("Video, sound and pictures (" + " ".join(f"*{e}" for e in sorted(ve.VIDEO_EXTS | ve.AUDIO_EXTS |
-                                                                                  ve.IMAGE_EXTS)) + ");;All files (*)")
+MEDIA_FILTER = ("Video, sound and pictures (" + " ".join(f"*{e}" for e in sorted(ve.VIDEO_EXTS | ve.AUDIO_EXTS | ve.IMAGE_EXTS |
+                                                                                  {".gif"} | vtake.TO_PICTURE)) + ");;All files (*)")
 SIZES = [("1920 × 1080 (Full HD)", 1920, 1080), ("1280 × 720 (HD)", 1280, 720), ("3840 × 2160 (4K)", 3840, 2160),
          ("1080 × 1920 (vertical – Reels, Shorts)", 1080, 1920), ("1080 × 1080 (square)", 1080, 1080),
          ("854 × 480", 854, 480)]
 RATES = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
+SCOPES = {"clip": "Clip", "group": "Group", "film": "Whole film"}      # what the colour controls change
+LOW_SCREEN = 760       # px the Editor is high: below this the colour controls under the picture show one part at a time
 CLIP_COLOURS = {"video": QColor(59, 91, 140), "image": QColor(110, 74, 140), "audio": QColor(44, 110, 80),
-                "title": QColor(150, 96, 40), "shape": QColor(128, 110, 46), "color": QColor(92, 92, 104)}
+                "title": QColor(150, 96, 40), "shape": QColor(128, 110, 46), "color": QColor(92, 92, 104),
+                "adjust": QColor(96, 74, 150)}
 
 
 def cache_dir() -> str:
@@ -70,6 +74,7 @@ class Canvas(QWidget):
         self.mon = monitor
         self.img: QImage | None = None
         self.img_before: QImage | None = None      # (Phase 90: the left half of a before / after split)
+        self.pair: list | None = None              # (Phase 137) trimming: [picture, picture, words, words]
         self.guides = False
         self.drag: dict | None = None
         self.snap_lines = (False, False)
@@ -108,7 +113,7 @@ class Canvas(QWidget):
     # ---- the selected clip
     def current_layer(self):
         p = self.mon.view_project()
-        cid = self.mon.selected
+        cid = "" if self.mon.bare else self.mon.selected           # (30 Dec 2026: on the whole screen only the picture)
         if p is None or not cid:
             return None
         t = self.mon.frame_t
@@ -146,6 +151,8 @@ class Canvas(QWidget):
         drawn (a small margin around its words), so a click elsewhere reaches the video under it. (Captions on top
         made every click pick a caption – the owner: "allowed to edit the caption only".)"""
         m = L.media
+        if m.kind == "adjust":                             # (Phase 137: nothing to see of itself – what is under it is hit)
+            return False
         if m.kind not in ("title", "shape"):
             return True
         c = L.clip
@@ -175,6 +182,10 @@ class Canvas(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(11, 11, 13))
+        if self.pair is not None:
+            self._paint_pair(p)
+            p.end()
+            return
         fr = self.frame_rect()
         if self.img is not None and not self.img.isNull():
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
@@ -197,7 +208,22 @@ class Canvas(QWidget):
                            QColor(0, 0, 0, 140))
                 p.setPen(QColor(255, 255, 255))
                 p.drawText(r, align | Qt.AlignVCenter, text)
-        if self.guides:
+        pr = self.mon.view_project()
+        if (self.guides or getattr(self, "caption_room", False)) and pr is not None and vcaptions.tall(pr.width, pr.height):
+            # 30 Dec 2026: where Reels, Shorts and TikTok lay their own words and buttons over a tall video
+            s = vcaptions.SAFE
+            free = QRectF(fr.left() + fr.width() * s["left"], fr.top() + fr.height() * s["top"],
+                          fr.width() * (1 - s["left"] - s["right"]), fr.height() * (1 - s["top"] - s["bottom"]))
+            shade = QPainterPath()
+            shade.addRect(fr)
+            hole = QPainterPath()
+            hole.addRect(free)
+            p.fillPath(shade.subtracted(hole), QColor(0, 0, 0, 70))
+            p.setPen(QPen(QColor(255, 255, 255, 120), 1, Qt.DashLine))
+            p.drawRect(free)
+            x = fr.right() - fr.width() * s["buttons"]
+            p.drawLine(QPointF(x, free.top()), QPointF(x, free.bottom()))
+        elif self.guides:
             p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.DashLine))
             for f in (0.9, 0.8):                            # action safe, title safe
                 p.drawRect(QRectF(fr.center().x() - fr.width() * f / 2, fr.center().y() - fr.height() * f / 2,
@@ -228,11 +254,37 @@ class Canvas(QWidget):
             p.drawLine(c - QPointF(0, 5), c + QPointF(0, 5))
         p.end()
 
+    def pair_rects(self) -> tuple[QRectF, QRectF]:
+        """Where the two pictures of a trim go: side by side, as big as they fit."""
+        pr = self.mon.view_project()
+        ratio = pr.width / max(1, pr.height) if pr is not None else 16 / 9
+        r = QRectF(self.rect()).adjusted(6, 6, -6, -28)
+        w = min((r.width() - 6) / 2, r.height() * ratio)
+        h = w / ratio
+        y = r.center().y() - h / 2
+        return QRectF(r.center().x() - 3 - w, y, w, h), QRectF(r.center().x() + 3, y, w, h)
+
+    def _paint_pair(self, p: QPainter):
+        a, b, la, lb = self.pair
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for r, img, text in zip(self.pair_rects(), (a, b), (la, lb)):
+            if img is not None and not img.isNull():
+                p.drawImage(r, img)
+            else:
+                p.fillRect(r, Qt.black)
+            p.setPen(QColor(235, 235, 240))
+            p.drawText(QRectF(r.left(), r.bottom() + 3, r.width(), 20), Qt.AlignCenter, text)
+
     # ---- dragging
     def mousePressEvent(self, e):
         if e.button() != Qt.LeftButton:
             return super().mousePressEvent(e)
         pos = e.position()
+        if self.pipette is not None:                          # (30 Dec 2026: "Pick" – this click takes a colour)
+            rgb = self.colour_at(pos)
+            if rgb is not None:
+                self.pipette(rgb)
+            return
         kind, L = self._hit(pos)
         p = self.mon.view_project()
         if kind in (None, "move") and p is not None:          # (Phase 88: the topmost thing drawn there wins –
@@ -260,8 +312,24 @@ class Canvas(QWidget):
                      "base": {n: c.value(n, t) for n in ve.PROPS}, "values": {}}
         e.accept()
 
+    pipette = None                                            # called with the colour of the next click
+
+    def colour_at(self, pos) -> list | None:
+        """The picture's colour under the mouse (0–1; the middle of 5 × 5 points – never one noisy point)."""
+        fr = self.frame_rect()
+        if self.img is None or self.img.isNull() or not fr.contains(pos):
+            return None
+        x = int((pos.x() - fr.left()) / fr.width() * self.img.width())
+        y = int((pos.y() - fr.top()) / fr.height() * self.img.height())
+        near = [self.img.pixelColor(max(0, min(self.img.width() - 1, x + i)), max(0, min(self.img.height() - 1, y + j)))
+                for i in range(-2, 3) for j in range(-2, 3)]
+        return [sorted(v)[12] for v in zip(*((c.redF(), c.greenF(), c.blueF()) for c in near))]
+
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self.drag is None and self.pipette is not None:
+            self.setCursor(Qt.CrossCursor)
+            return
         if self.drag is None:
             kind, _L = self._hit(pos)
             self.setCursor({"move": Qt.SizeAllCursor, "rotate": Qt.CrossCursor}.get(
@@ -337,6 +405,7 @@ class Monitor(QWidget):
     activated = Signal(str)                 # a clip double-clicked in the picture (a title: edit its words)
     painted = Signal(object)                # a new picture on the monitor (the scopes follow it)
     motion_done = Signal(str, dict)         # a clip dragged on the picture: its new values
+    told = Signal(str)                      # (Phase 137) something the user should know: the preview was restarted …
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -346,7 +415,7 @@ class Monitor(QWidget):
         self.video.setStyleSheet("background:black;")
         self.video.setMinimumSize(320, 180)
         self.note = QLabel("Add clips to the timeline – they play here.", alignment=Qt.AlignCenter, wordWrap=True)
-        self.note.setStyleSheet(f"background:#000; color:{theme.MUTED};")
+        self.note.setStyleSheet("background:#000; color:#a4a4a4;")          # (Phase 141: readable on black in every skin)
         self.canvas = Canvas(self)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.note)
@@ -370,20 +439,120 @@ class Monitor(QWidget):
         self.project: ve.Project | None = None
         self.override: ve.Project | None = None
         self.selected = ""
+        self.bare = False                   # (30 Dec 2026: on the whole screen – no frame and handles on the picture)
         self.frame_t = 0.0
         self.quality = 1.0                  # 1 full, 0.5 half, 0.25 quarter (of the monitor's size)
         self.rendered = 0
-        self._rt: vcomp.RenderThread | None = None
-        self._rt_b: vcomp.RenderThread | None = None     # (Phase 90: the "before" side of a split)
+        self.helper: vhelper.Helper | None = None        # (Phase 137: decodes, paints and plays in its own process)
+        self._rt: vhelper.Painter | vcomp.RenderThread | None = None
+        self._rt_b: vhelper.Painter | vcomp.RenderThread | None = None     # (Phase 90: the "before" side of a split)
+        self.dragging = False                            # (Phase 137: the playhead is being dragged)
+        self._last_frame = -1
+        self._sought = (0.0, 0.0)           # (when, where to) – mpv still tells the old place for a moment
+        self._moved = (0.0, -1.0)           # (when the sound's clock last moved, where)
+        self._even: tuple | None = None     # (when, position) – the sound's clock made even, see pos()
+        self._floor = 0.0                   # where it began to play (mpv first tells a place a little before it)
+        self._no_device = False             # no speakers connected the last time it was asked
+        self.rate = 1.0                     # (Phase 137: J / K / L – how fast it plays, below 0 backwards)
+        self._pair_rt: list = [None, None]  # (Phase 137: the painters of the two pictures of a trim)
+        self._shut = False
         self.split = None                                # fn(project copy) → the before; None = no split
         self._last_req = -1.0
         self._clock: tuple | None = None    # (monotonic at start, position at start) – no mpv: a silent clock
         self._tick = QTimer(self, interval=15)
         self._tick.timeout.connect(self._on_tick)
+        self._rest = QTimer(self, singleShot=True, interval=20000)
+        self._rest.timeout.connect(self._let_go)
         self._resize = QTimer(self, singleShot=True, interval=60)
         self._resize.timeout.connect(lambda: self.request(self.last_time(), force=True))
 
+    # ---- the helper process (Phase 137)
+    def _help(self) -> "vhelper.Helper":
+        if self.helper is None:
+            ref = __import__("weakref").ref(self)
+
+            def back(info):                                  # (a thread of the helper's)
+                ui(lambda: ref() is not None and ref()._helper_back(info))
+            self.helper = vhelper.Helper(back, lambda text: ui(lambda: ref() is not None and ref().told.emit(text)))
+        return self.helper
+
+    def warm(self) -> None:
+        """The Editor is shown: have the helper there before the first picture is wanted."""
+        if self.comp and vhelper.enabled() and not self._shut:
+            self._help().start()
+
+    def _painter(self, lane: int, done):
+        return self._help().painter(lane, done) if vhelper.enabled() else vcomp.RenderThread(done)
+
+    def _helper_back(self, info: dict) -> None:
+        """The helper had ended by itself and is there again (or rests): go on at the same moment."""
+        if self._shut or self.helper is None:
+            return
+        play = self.playing() or (self.p is not None and self._want_play and self.pos() < self.duration() - 0.1)
+        t = self.pos() if info.get("where") is None else min(info["where"], self.duration())
+        if info["rest"]:
+            self._want_pos, self._want_play, self._clock, self._ready = t, False, None, False
+            self._tick.stop()
+            self.told.emit("The preview stopped – press Play to try again")
+            return
+        if info["action"] == "no sound" and self.p is not None:
+            self._no_sound(play, t)
+        if self.p is not None and isinstance(self.p, vhelper.Mpv):
+            self.p.revive()
+            if self._prev is not None:
+                self.show_preview(self._prev, t, not play, self._size)
+        self.request(t, force=True)
+        if self.split is not None:
+            self._request_before(t, *self.render_size())
+        name = os.path.basename(info["path"])
+        if info["why"]:
+            self.told.emit(f"{name} can't be read" if info["action"] == "unreadable" else
+                           "The preview was restarted – no sound now" if info["action"] == "no sound" else
+                           "The preview was restarted")
+
+    def _no_sound(self, play: bool, t: float) -> None:
+        """The picture plays on by its own clock."""
+        old, self.p = self.p, None
+        mpv_setup.stop(old)
+        self._ready, self._clock = True, None
+        self._want_pos, self._want_play = t, play
+        if play:
+            self.play(True)
+
+    def _let_go(self) -> None:
+        """Not looked at for a while: the files are closed (they are opened again when needed)."""
+        if self.isVisible() or self.playing():
+            return
+        if self.helper is not None:
+            threading.Thread(target=self.helper.let_go, daemon=True).start()
+        elif self._rt is not None:
+            threading.Thread(target=self._rt.let_go, daemon=True).start()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._rest.start()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._rest.stop()
+
     def _engine(self):
+        """The player for the sound – in the helper's process (Phase 137)."""
+        if self.p is None and self.comp and vhelper.enabled():
+            if self._help().no_sound or mpv_setup.load() is None:
+                self.error = "" if self.helper.no_sound else \
+                    "The preview needs the player engine (mpv) – open the Player once to download it."
+                return None
+            opts = dict(keep_open="yes", idle="yes", ytdl=False, osc=False, input_default_bindings=False,
+                        input_vo_keyboard=False, load_unsafe_playlists=False, config=False, load_scripts=False,
+                        vo="null", vid="no", force_window="no", **({"ao": "null"} if self.headless else mpv_setup.KEEP_SOUND))
+            self.p = mpv_setup.track(vhelper.Mpv(self._help(), opts), self.headless)
+            sound_out.follow()                               # (a speaker switched on later is heard at once)
+            self.p.af = vaudio.METER_AF
+            return self.p
+        return self._engine_here()
+
+    def _engine_here(self):
         if self.p is not None:
             return self.p
         mod = mpv_setup.load()
@@ -394,7 +563,7 @@ class Monitor(QWidget):
             return None
         opts = dict(keep_open="yes", idle="yes", ytdl=False, osc=False, input_default_bindings=False,
                     input_vo_keyboard=False, hwdec="auto-safe", force_window="yes", load_unsafe_playlists=False,
-                    config=False, load_scripts=False)     # (Phase 109: no Lua scripts – nothing here uses them)
+                    config=False, load_scripts=False, **mpv_setup.KEEP_SOUND)     # (Phase 109: no Lua scripts – nothing here uses them)
         if self.headless:
             opts.update(vo="null", ao="null", force_window="no")
         elif self.comp:
@@ -402,7 +571,8 @@ class Monitor(QWidget):
         else:
             opts["wid"] = str(int(self.video.winId()))
         try:
-            self.p = mpv_setup.track(mod.MPV(loglevel="error", **opts))
+            self.p = mpv_setup.track(mod.MPV(loglevel="error", **opts), self.headless)
+            sound_out.follow()
         except Exception as e:  # noqa: BLE001
             self.error = f"The preview couldn't start: {e}"
             if not self.comp:
@@ -460,8 +630,11 @@ class Monitor(QWidget):
         if p.duration() <= 0:
             self.stack.setCurrentWidget(self.note)
             self.note.setText("Add clips to the timeline – they play here.")
-        else:
-            self.stack.setCurrentWidget(self.canvas)
+            self.canvas.img = None
+            if self.helper is not None:                      # (Phase 137: an empty timeline keeps no file open)
+                threading.Thread(target=self.helper.let_go, daemon=True).start()
+            return                                           # (nothing to paint: no helper is started for it)
+        self.stack.setCurrentWidget(self.canvas)
         self.request(self.pos() if self.playing() else self._want_pos, force=True)
 
     def set_selected(self, cid: str):
@@ -517,13 +690,91 @@ class Monitor(QWidget):
             return
         if not force and abs(t - self._last_req) < 1e-4:
             return
+        p = self.view_project()
+        if not force and not self.dragging and self.playing():
+            # (Phase 137) each picture once, asked for a little early: it is on the screen when its sound is heard
+            k = int(math.floor((t + self._lead()) * p.fps + 1e-6))
+            if k == self._last_frame:
+                return
+            self._last_frame = k
+            t = min(k / p.fps, max(0.0, p.duration() - 0.5 / p.fps))
+        else:
+            self._last_frame = -1
         self._last_req = t
         if self._rt is None:
-            self._rt = vcomp.RenderThread(self._painted)
+            self._rt = self._painter(0, self._painted)
             self._rt.start()
         w, h = self.render_size()
-        self._rt.request(self.view_project(), max(0.0, t), w, h)
+        self._rt.request(p, max(0.0, t), w, h, rough=self.dragging)
         self._request_before(t, w, h)
+
+    # ---- trimming: two pictures (Phase 137)
+    def show_pair(self, p: ve.Project, ta: float | None, tb: float | None, la: str, lb: str) -> None:
+        """The last picture before a cut and the first one after it, as the trial timeline p has them (None: black)."""
+        if not self.comp:
+            return
+        c = self.canvas
+        old = c.pair or [None, None]
+        c.pair = [old[0] if ta is not None else None, old[1] if tb is not None else None, la, lb]
+        r = c.pair_rects()[0]
+        dpr = c.devicePixelRatioF() or 1.0
+        w, h = max(16, int(r.width() * dpr)), max(9, int(r.height() * dpr))
+        for i, t in enumerate((ta, tb)):
+            if t is None:
+                continue
+            if self._pair_rt[i] is None:
+                self._pair_rt[i] = self._painter(2 + i, lambda img, req, i=i: ui(lambda: self._show_half(i, img)))
+                self._pair_rt[i].start()
+            self._pair_rt[i].request(p, max(0.0, t), w, h)
+        c.update()
+
+    def _show_half(self, i: int, img) -> None:
+        if img is not None and self.canvas.pair is not None:
+            self.canvas.pair[i] = img
+            self.canvas.update()
+
+    def end_pair(self) -> None:
+        if self.canvas.pair is not None:
+            self.canvas.pair = None
+            self.canvas.update()
+
+    # ---- J / K / L (Phase 137)
+    def _set_rate(self, r: float) -> None:
+        if r != self.rate:
+            if self.p is not None and 0 < r <= 2 or self.p is not None and self.p.speed not in (None, 1, 1.0):
+                self.p.speed = float(r) if 0 < r <= 2 else 1.0
+            self.rate = float(r)
+
+    def play_at(self, rate: float) -> None:
+        """Play at this speed (below 0: backwards). Up to double speed with the sound, otherwise the picture only."""
+        t = self.pos()
+        if self.playing():
+            self.play(False)
+        if not rate or self.duration() <= 0:
+            return
+        if rate > 0 and t >= self.duration() - 0.05:
+            t = 0.0
+        if 0 < rate <= 2 and self.p is not None and self._ready:
+            self._set_rate(rate)
+            if abs(self.pos() - t) > 0.04:
+                self.seek(t)
+            self._begin()
+            return
+        self._set_rate(rate)
+        self._want_pos = t
+        self._clock = (time.monotonic(), t)
+        self._tick.start()
+
+    def _lead(self) -> float:
+        """How long a picture takes from being asked for to the screen (at most 0.08 s)."""
+        return min(0.08, getattr(self._rt, "took", 0.0) + 0.008) if self._clock is None else 0.0
+
+    def drag(self, on: bool) -> None:
+        """The playhead is being dragged (Phase 137): the nearest picture at once, the exact one as soon as it is found."""
+        if self.dragging != on:
+            self.dragging = on
+            if not on:
+                self.request(self.last_time(), force=True)
 
     def set_split(self, fn) -> None:
         """Phase 90: before | after side by side – fn(project copy) makes the "before" (None: no split)."""
@@ -545,7 +796,7 @@ class Monitor(QWidget):
         except ve.EditError:
             return
         if self._rt_b is None:
-            self._rt_b = vcomp.RenderThread(lambda img, req: ui(lambda: self._show_before(img)))
+            self._rt_b = self._painter(1, lambda img, req: ui(lambda: self._show_before(img)))
             self._rt_b.start()
         self._rt_b.request(q, max(0.0, t), w, h)
 
@@ -573,6 +824,8 @@ class Monitor(QWidget):
 
     def reset_painter(self):
         """(Phase 58) A fresh painter – it opens the files again (another decoder, proxies or cache deleted)."""
+        if self.helper is not None:
+            self.helper.refresh()
         if self._rt is not None:
             self._rt.stop()
             self._rt = None
@@ -594,9 +847,9 @@ class Monitor(QWidget):
             self.request(self.pos())
             return
         t = self.pos()
-        if self._clock is not None and t >= self.duration() - 1e-3:
+        if self._clock is not None and (t >= self.duration() - 1e-3 if self.rate > 0 else t <= 0.0):
             self.play(False)
-            t = self.duration()
+            t = self.duration() if t > 0 else 0.0
         self.request(t)
 
     # ---- mpv's side (sound, the clock; the picture too without the compositor)
@@ -608,6 +861,9 @@ class Monitor(QWidget):
         self._ready = False
         self._ids = {}
         self._want_pos, self._want_play = max(0.0, pos), not paused
+        self._set_rate(1.0)
+        self._clock = None                                 # (Phase 137: Play pressed before the sound was there started the
+        #                                                    silent clock, and it was never taken back)
         if prev is None:
             self.stack.setCurrentWidget(self.note)
             self.note.setText((self.error if not self.comp else "") or "Add clips to the timeline – they play here.")
@@ -617,7 +873,11 @@ class Monitor(QWidget):
                 except Exception:  # noqa: BLE001
                     pass
             return
-        p = self._engine()
+        self._no_device = self.comp and not self.headless and not mpv_setup.sound_device()
+        if self._no_device:                                # (Phase 137: mpv would wait for speakers that aren't there)
+            old, self.p = self.p, None
+            mpv_setup.stop(old)
+        p = None if self._no_device else self._engine()
         if p is None:
             if self.comp:                                  # (no mpv: the picture still plays, silently)
                 self.stack.setCurrentWidget(self.canvas)
@@ -637,11 +897,15 @@ class Monitor(QWidget):
             return
         token = self._token
         started = time.time()
+        self._moved, self._even = (time.monotonic(), -1.0), None
 
         def wire():
             """When mpv has opened the cut lists: route the audio tracks into the mix (their ids are known now)."""
+            nonlocal started
             if token != self._token or self.p is None:
                 return
+            if self.helper is not None and not self.helper.ready and self.helper.pr is not None:
+                started = time.time()                      # (Phase 137: the helper itself is still starting)
             try:
                 tl = self.p.track_list or []
                 loading = self.p.time_pos is None
@@ -672,12 +936,39 @@ class Monitor(QWidget):
         except Exception:  # noqa: BLE001
             return default
 
-    def pos(self) -> float:
+    def _raw_pos(self) -> float:
         if self._clock is not None:
-            return min(self.duration(), self._clock[1] + time.monotonic() - self._clock[0])
+            return max(0.0, min(self.duration(), self._clock[1] + self.rate * (time.monotonic() - self._clock[0])))
         if not self._ready or self.p is None:
             return self._want_pos
         return float(self._get("time-pos", self._want_pos) or 0.0)
+
+    def pos(self) -> float:
+        """Where it is now. Playing only sound, mpv tells its place about 11 times a second (measured) – pictures that
+        followed that would step: between two of its answers the time runs on by itself, gently held to mpv's (Phase
+        130 in Quick edit, 137 here)."""
+        t = self._raw_pos()
+        if self._clock is not None or not self._ready or self.p is None:
+            return t
+        now = time.monotonic()
+        when, to = self._sought
+        if abs(t - to) > 0.3 + (now - when) * abs(self.rate) and now - when < 0.3:           # (a jump not done yet)
+            self._even = None
+            return to
+        if not self.playing():                               # (paused, mpv tells a place ~0.15 s before where it was put;
+            self._even = None                                #  at the end it pauses by itself)
+            return t if self._want_play else self._want_pos
+        if t != self._moved[1]:                              # (a new answer)
+            self._moved = (now, t)
+            said = getattr(self.p, "_news", None) if isinstance(self.p, vhelper.Mpv) else None
+            late = max(0.0, min(0.2, now - said[0])) if said and said[0] and said[1] == t else 0.0
+            here = t + late * self.rate
+            guess = self._even[1] + (now - self._even[0]) * self.rate if self._even else here
+            self._even = (now, here if abs(here - guess) > 0.15 else guess + 0.1 * (here - guess))
+        if self._even is None:
+            return max(t, self._floor)
+        t = min(self._even[1] + (now - self._even[0]) * self.rate, t + 0.3 * self.rate, self.duration())
+        return max(t, self._floor)                           # (the sound takes ~0.1 s to be heard: the picture waits)
 
     def playing(self) -> bool:
         if self._clock is not None:
@@ -689,6 +980,20 @@ class Monitor(QWidget):
         return not bool(self._get("pause", True))
 
     def play(self, on: bool):
+        if on and self.helper is not None and self.helper.resting:      # (Phase 137: one more try)
+            self._want_play = True
+            self.helper.wake()
+            return
+        if on and self._no_device and self._prev is not None and mpv_setup.sound_device():   # (plugged in since)
+            self.show_preview(self._prev, self.pos(), False, self._size)
+            return
+        if self.p is not None and self._clock is not None:  # (Phase 137: J / L ran the picture by its own clock)
+            self._want_pos, self._clock = self.pos(), None
+            self._set_rate(1.0)
+            self.seek(self._want_pos)
+            if not on:
+                self.request(self._want_pos, force=True)
+                return
         if self.comp and self.p is None:                    # the silent clock
             if on and self.duration() > 0:
                 start = self.pos()
@@ -699,10 +1004,25 @@ class Monitor(QWidget):
             elif not on and self._clock is not None:
                 self._want_pos = self.pos()
                 self._clock = None
+                self.rate = 1.0
             return
         if self.p is None or self._prev is None:
             return
+        if not on and self._ready:
+            self._want_pos = self.pos()
+        if not on and self.rate != 1.0:
+            t = self._want_pos
+            self.p.pause = True
+            self._set_rate(1.0)
+            self.seek(t)
+        elif on:
+            self._set_rate(1.0)
+        self._begin(on)
+
+    def _begin(self, on: bool = True):
+        self._floor = self._want_pos if on and self._ready else 0.0
         self._want_play = on
+        self._moved, self._even = (time.monotonic(), -1.0), None
         if on and self.comp:
             self._tick.start()
         if not self._ready:
@@ -719,6 +1039,11 @@ class Monitor(QWidget):
         if dur <= 0:
             return
         self._want_pos = max(0.0, min(t, dur - 0.001))
+        self._sought = (time.monotonic(), self._want_pos)
+        self._floor = 0.0
+        self._moved, self._even = (time.monotonic(), -1.0), None
+        if self.helper is not None and self.helper.resting:
+            self.helper.wake()
         if self._clock is not None:
             self._clock = (time.monotonic(), self._want_pos)
         if self.p is not None and self._ready and self._prev is not None:
@@ -730,6 +1055,10 @@ class Monitor(QWidget):
 
     def shutdown(self):
         self._tick.stop()
+        for rt in self._pair_rt:
+            if rt is not None:
+                rt.stop()
+        self._pair_rt = [None, None]
         if self._rt is not None:
             self._rt.stop()
             self._rt = None
@@ -738,6 +1067,10 @@ class Monitor(QWidget):
             self._rt_b = None
         p, self.p = self.p, None                            # (Phase 109: let go first, then stop it)
         mpv_setup.stop(p)
+        self._shut = True
+        h, self.helper = self.helper, None
+        if h is not None:
+            h.close()
 
 
 # ====================================================================== the project bin
@@ -787,6 +1120,15 @@ class MediaBin(QListWidget):
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setWordWrap(True)
         self.setSpacing(2)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)       # (Phase 142: names are shortened instead)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if e.oldSize().width() != e.size().width():                    # (names follow the panel's width)
+            for i in range(self.count()):
+                m = self.ed.project.media.get(self.item(i).data(Qt.UserRole))
+                if m is not None:
+                    self.item(i).setText(self.ed._bin_words(m))
 
     def mimeData(self, items):
         md = QMimeData()
@@ -843,7 +1185,7 @@ class EffectList(QListWidget):
 TRANS_ICONS = {"dissolve": "blur", "dip_black": "circle-half-full", "dip_white": "circle-outline",
                "wipe": "arrow-left-bold-box-outline", "push": "arrow-collapse-left", "cover": "layers-outline",
                "iris": "circle-double", "clock": "clock-outline", "zoom": "magnify-expand", "blinds": "view-week-outline"}
-GEN_ICONS = {"title": "format-text", "shape": "shape-outline", "color": "palette-outline"}
+GEN_ICONS = {"title": "format-text", "shape": "shape-outline", "color": "palette-outline", "adjust": "tune-vertical"}
 
 
 class ColourButton(QPushButton):
@@ -1128,6 +1470,7 @@ class SmartDialog(QDialog):
               "fillers": "Remove “um”, “uh” …", "subtitles": "Subtitles from speech", "scenes": "Split at scene changes",
               "reframe": "Auto reframe", "duck": "Turn the music down under speech", "sync": "Line up by sound",
               "normalize": "Make the clips as loud as …", "loudness": "Loudness of the timeline",
+              "mix": "Mix the sound in one click",
               "short": "Auto edit: talking video → Short", "clean": "Auto edit: clean up a talk",
               "captions": "Word-by-word captions", "beats": "Cut on the beat", "montage": "Music montage"}
 
@@ -1155,6 +1498,8 @@ class SmartDialog(QDialog):
                     "as volume keyframes you can still move on the timeline.",
             "sync": "Lines the selected clips up by their sound – the camera's clip and a separate sound recorder's, "
                     "or two cameras: the one with a picture stays, the others move (with their linked clips).",
+            "mix": "Voices cleaned and equally loud, music under them and lower while someone speaks. Every volume can still "
+                   "be changed by hand.",
             "normalize": "Measures how loud the selected clips are (EBU R128 loudness, with their effects) and sets "
                          "each one's volume so they are equally loud.",
             "loudness": "Measures the whole mix (or the zone) as the export would make it: loudness in LUFS, the "
@@ -1279,6 +1624,8 @@ class SmartDialog(QDialog):
         self.status = QLabel("", wordWrap=True)
         lay.addWidget(self.prog)
         lay.addWidget(self.status, 1)
+        from .worktime import WorkTime
+        self.work = WorkTime(self, self.status.setText, self.prog)
         bb = QDialogButtonBox()
         self.find_b = bb.addButton("Measure" if mode in ("loudness", "normalize") else "Find",
                                    QDialogButtonBox.ActionRole)
@@ -1290,7 +1637,7 @@ class SmartDialog(QDialog):
         self.stop_b.hide()
         self.find_b.clicked.connect(self.start)
         self.apply_b.clicked.connect(self.apply_result)
-        self.stop_b.clicked.connect(self.stop.set)
+        self.stop_b.clicked.connect(self.stop_now)
         self.close_b.clicked.connect(self.reject)
         lay.addWidget(bb)
         self.resize(self.sizeHint().expandedTo(QSize(480, 300)))   # (Phase 78: tall enough for every row)
@@ -1331,13 +1678,12 @@ class SmartDialog(QDialog):
         return o
 
     def start(self):
-        self.stop.clear()
+        self.stop = stop = threading.Event()                    # (a new one: the last work may still be ending)
         self.result = None
         self.apply_b.setEnabled(False)
         self.find_b.setEnabled(False)
         self.stop_b.show()
-        self.prog.setValue(0)
-        self.status.setText("Working…")
+        self.work.begin("Working…")
         o = self.options()
         snap = self.ed.project.copy()
         clips = list(self.clips)
@@ -1346,32 +1692,36 @@ class SmartDialog(QDialog):
                      snap.media_of(c).kind == "video"]
 
         def say(text, frac=None):
-            def go():
-                if text:
-                    self.status.setText(text)
-                if frac is not None:
-                    self.prog.setValue(int(frac * 1000))
-            ui(go)
+            ui(lambda: self.stop is stop and self.work.tell(text, frac))
+
+        def end(res, text):                                     # (stopped, or begun again: this one says nothing more)
+            ui(lambda: self.stop is stop and not stop.is_set() and self._finished(res, text))
 
         def job():
             try:
-                res = smart_find(self.mode, snap, clips, o, say, self.stop)
+                res = smart_find(self.mode, snap, clips, o, say, stop)
             except (vsmart.Stopped, InterruptedError):
-                ui(lambda: self._finished(None, "Stopped."))
+                pass
             except (vsmart.SmartError, ve.EditError, vaudio.SoundError, vauto.AutoError) as e:
                 msg = str(e)
-                ui(lambda: self._finished(None, msg))
+                end(None, msg)
             except Exception as e:  # noqa: BLE001
                 log.exception("smart editing")
                 msg = f"{e.__class__.__name__}: {e}"
-                ui(lambda: self._finished(None, msg))
+                end(None, msg)
             else:
-                ui(lambda: self._finished(res, res["summary"]))
+                end(res, res["summary"])
         self.worker = threading.Thread(target=job, daemon=True, name="udp-smart")
         self.worker.start()
 
+    def stop_now(self):
+        """Stop: at once – the work ends by itself behind it, and what it still finds is not used."""
+        self.stop.set()
+        self._finished(None, "Stopped – nothing was changed.")
+
     def _finished(self, res, text):
         self.result = res
+        self.work.end()
         self.status.setText(text)
         self.find_b.setEnabled(True)
         self.stop_b.hide()
@@ -1402,6 +1752,9 @@ def smart_find(mode: str, p: ve.Project, clip_ids: list, o: dict, say, stop) -> 
     """Do the finding for a SmartDialog (any thread): {"ok", "summary", "edit" (fn(project)), "done"}."""
     if mode in ("duck", "sync", "normalize", "loudness"):                  # (Phase 57: the Sound menu)
         return ss.sound_find(mode, p, clip_ids, o, say, stop)
+    if mode == "mix":                                                      # (30 Dec 2026)
+        from .. import vmix
+        return vmix.find(p, clip_ids, o, say, stop)
     if mode in vauto.MODES:                                                # (Phase 78: auto edit)
         return vauto.find(mode, p, clip_ids, o, say, stop)
     if not clip_ids:
@@ -1417,8 +1770,9 @@ def smart_find(mode: str, p: ve.Project, clip_ids: list, o: dict, say, stop) -> 
         m = p.media_of(c)
         if c.retimed():
             raise ve.EditError("This works on clips at normal speed – set the clip's speed back to 100 % first")
-        say("Reading the sound…", 0.02)
-        audio = vsmart.read_sound(m.path, c.inp, c.dur)
+        say("Reading the sound…", 0.0)
+        first = {"quiet": 1.0, "novoice": 0.5}.get(mode, 0.05)
+        audio = vsmart.read_sound(m.path, c.inp, c.dur, stop, lambda f: say(None, first * f))
         cid = c.id
 
         def to_tl(ranges):
@@ -1428,7 +1782,7 @@ def smart_find(mode: str, p: ve.Project, clip_ids: list, o: dict, say, stop) -> 
                 found, thr = vsmart.quiet_ranges(audio, o.get("thr"), o["min_len"], o["pad"])
                 how = f"quieter than {thr:.0f} dB"
             else:
-                say("Listening for speech…", 0.3)
+                say("Listening for speech…", 0.5)
                 found = vsmart.no_voice_ranges(audio, o["min_len"], o["pad"])
                 how = "with no voice"
             total = sum(b - a for a, b in found)
@@ -1527,6 +1881,15 @@ class Timeline(QAbstractScrollArea):
         self.drop_trans: tuple | None = None     # (track id, clip id) while dragging a transition (Phase 54)
         self._seg_proj = None                    # (Phase 58) the render bar's states for this project
         self._seg_state: dict = {}
+        self._seg_old: dict = {}                 # (Phase 137: shown until the new ones are worked out)
+        self._seg_more = QTimer(self, singleShot=True, interval=0)
+        self._seg_more.timeout.connect(self._work_out_segments)
+        self._still = None                       # (Phase 137) the timeline without its playhead, as last painted
+        self._still_key = None
+        self._only_playhead = False
+        self._there: dict = {}                   # file -> (is it there, when it was looked at)
+        self.trial: ve.Project | None = None     # (Phase 137) the timeline as a trim being dragged would leave it
+        self._trim_word = ""
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -1539,7 +1902,7 @@ class Timeline(QAbstractScrollArea):
     # ---- geometry
     @property
     def p(self) -> ve.Project:
-        return self.ed.project
+        return self.trial or self.ed.project                 # (Phase 137: trimming shows the timeline as it will be)
 
     def x(self, t: float) -> float:
         return self.HEADER + (t - self.x0) * self.pps
@@ -1627,6 +1990,7 @@ class Timeline(QAbstractScrollArea):
                 pts += [c.start, c.end]
         if self.p.zone:
             pts += list(self.p.zone)
+        pts += [k["t"] for k in self.p.markers if k["id"] not in ignore]
         return pts
 
     def snapped(self, times: list[float], ignore=()) -> float:
@@ -1642,19 +2006,87 @@ class Timeline(QAbstractScrollArea):
         return shift
 
     # ---- painting
+    def move_playhead(self):
+        """Only the playhead moved (Phase 137): the rest is shown again as it was painted – while playing, the whole
+        timeline was painted 25 times a second."""
+        self._only_playhead = True
+        self.viewport().update()
+
+    def _key(self):
+        """Everything the painted timeline depends on besides the playhead and the pointer."""
+        ed = self.ed
+        return (id(self.p), len(self.p.clips), len(ed.undo_stack), frozenset(self.selected), self.x0, self.pps,
+                self.viewport().size().toTuple(), self.viewport().devicePixelRatioF(), self.verticalScrollBar().value(),
+                ed._thumbs_made, len(ed._peaks), len(self._seg_state), theme.BG, self.tool)
+
+    def _is_there(self, path: str) -> bool:
+        """The file exists (looked at again after 2 s – not for every clip in every paint)."""
+        now = time.monotonic()
+        hit = self._there.get(path)
+        if hit is None or now - hit[1] > 2.0:
+            hit = self._there[path] = (os.path.exists(path), now)
+        return hit[0]
+
     def paintEvent(self, _e):
         vp = self.viewport()
+        quick, self._only_playhead = self._only_playhead, False
+        moving = self.drag is not None and self.drag.get("kind") != "scrub" or self.drop_ghost or self.drop_trans
+        razor = self.tool == "razor" and self.hover_t is not None
+        if quick and not moving and self._still is not None and self._still_key == self._key():
+            p = QPainter(vp)
+            p.drawPixmap(0, 0, self._still)
+            self._paint_moving(p, razor)
+            p.end()
+            return
+        dpr = vp.devicePixelRatioF()
+        if self._still is None or self._still.size() != vp.size() * dpr:
+            self._still = QPixmap(vp.size() * dpr)
+            self._still.setDevicePixelRatio(dpr)
+        p = QPainter(self._still)
+        p.setFont(self.font())
+        self._paint_all(p)
+        p.end()
+        self._still_key = None if moving else self._key()
         p = QPainter(vp)
+        p.setFont(self.font())
+        p.drawPixmap(0, 0, self._still)
+        self._paint_moving(p, razor)
+        p.end()
+
+    def _paint_moving(self, p: QPainter, razor: bool):
+        """What moves without the clips changing: the razor's and the snap line, the playhead and its time."""
+        h = self.viewport().height()
+        if razor:
+            p.setPen(QPen(QColor(255, 200, 60), 1))
+            p.drawLine(QPointF(self.x(self.hover_t), self.RULER), QPointF(self.x(self.hover_t), h))
+        if self.snap_line is not None and self.drag:
+            p.setPen(QPen(QColor(255, 220, 90), 1, Qt.DashLine))
+            p.drawLine(QPointF(self.x(self.snap_line), self.RULER), QPointF(self.x(self.snap_line), h))
+        f = QFont(self.font())
+        f.setPointSizeF(max(7.0, f.pointSizeF() - 1.5))
+        p.setFont(f)
+        p.setPen(QColor(theme.TEXT))
+        p.drawText(QRect(8, 0, self.HEADER - 10, self.RULER), Qt.AlignVCenter | Qt.AlignLeft,
+                   ve.timecode(self.ed.playhead, self.p.fps))
+        x = self.x(self.ed.playhead)
+        if x >= self.HEADER:
+            p.setPen(QPen(QColor(235, 70, 70), 1))
+            p.drawLine(QPointF(x, 0), QPointF(x, h))
+            p.setBrush(QColor(235, 70, 70))
+            p.drawPolygon(QPolygonF([QPointF(x - 6, 0), QPointF(x + 6, 0), QPointF(x, 9)]))
+
+    def _paint_all(self, p: QPainter):
+        vp = self.viewport()
         p.setRenderHint(QPainter.Antialiasing, False)
         w, h = vp.width(), vp.height()
-        p.fillRect(0, 0, w, h, QColor(theme.BG))
+        p.fillRect(0, 0, w, h, QColor(theme.MEDIA_BG))
         rows = self.rows()
         moving = self._moving_offsets()
         self._pills = []                                  # (Phase 89: the dots on the clips – a click opens them)
         # track rows
         for i, (tr, top, th) in enumerate(rows):
-            p.fillRect(self.HEADER, top, w - self.HEADER, th, QColor(theme.PANEL if i % 2 else theme.PANEL_2))
-            p.setPen(QColor(theme.BORDER))
+            p.fillRect(self.HEADER, top, w - self.HEADER, th, QColor(theme.MEDIA_PANEL if i % 2 else theme.MEDIA_PANEL_2))
+            p.setPen(QColor(theme.MEDIA_BORDER))
             p.drawLine(0, top + th - 1, w, top + th - 1)
         # zone
         if self.p.zone:
@@ -1692,28 +2124,12 @@ class Timeline(QAbstractScrollArea):
             p.setBrush(QColor(79, 140, 255, 40))
             p.drawRect(QRectF(self.drag["origin"], self.drag["now"]).normalized())
         p.restore()
-        # razor line
-        if self.tool == "razor" and self.hover_t is not None:
-            p.setPen(QPen(QColor(255, 200, 60), 1))
-            p.drawLine(QPointF(self.x(self.hover_t), self.RULER), QPointF(self.x(self.hover_t), h))
-        # snap line
-        if self.snap_line is not None and self.drag:
-            p.setPen(QPen(QColor(255, 220, 90), 1, Qt.DashLine))
-            p.drawLine(QPointF(self.x(self.snap_line), self.RULER), QPointF(self.x(self.snap_line), h))
         self._paint_ruler(p, w)
         self._paint_headers(p, rows)
-        # playhead
-        x = self.x(self.ed.playhead)
-        if x >= self.HEADER:
-            p.setPen(QPen(QColor(235, 70, 70), 1))
-            p.drawLine(QPointF(x, 0), QPointF(x, h))
-            p.setBrush(QColor(235, 70, 70))
-            p.drawPolygon(QPolygonF([QPointF(x - 6, 0), QPointF(x + 6, 0), QPointF(x, 9)]))
-        p.end()
 
     def _paint_ruler(self, p: QPainter, w: int):
-        p.fillRect(0, 0, w, self.RULER, QColor(theme.PANEL))
-        p.setPen(QColor(theme.BORDER))
+        p.fillRect(0, 0, w, self.RULER, QColor(theme.MEDIA_PANEL))
+        p.setPen(QColor(theme.MEDIA_BORDER))
         p.drawLine(0, self.RULER - 1, w, self.RULER - 1)
         self._paint_render_bar(p, w)
         if self.p.zone:
@@ -1742,10 +2158,15 @@ class Timeline(QAbstractScrollArea):
                     p.setPen(QColor(theme.TEXT))
                     p.drawText(QPointF(x + 3, 12), label)
             t += minor
-        p.fillRect(0, 0, self.HEADER, self.RULER, QColor(theme.PANEL))
-        p.setPen(QColor(theme.TEXT))
-        p.drawText(QRect(8, 0, self.HEADER - 10, self.RULER), Qt.AlignVCenter | Qt.AlignLeft,
-                   ve.timecode(self.ed.playhead, self.p.fps))
+        for k in self.p.markers:                                      # (Phase 137)
+            x = self.x(k["t"])
+            if self.HEADER - 6 <= x <= w + 6:
+                p.setPen(QPen(QColor(0, 0, 0, 130), 1))
+                p.setBrush(QColor(ve.MARKER_COLOURS[k["color"]]))
+                p.drawPolygon(QPolygonF([QPointF(x - 5, 13), QPointF(x + 5, 13), QPointF(x + 5, 21), QPointF(x, 27),
+                                         QPointF(x - 5, 21)]))
+        p.setBrush(Qt.NoBrush)
+        p.fillRect(0, 0, self.HEADER, self.RULER, QColor(theme.MEDIA_PANEL))      # (its time: _paint_moving)
 
     def _paint_render_bar(self, p: QPainter, w: int):
         """(Phase 58) Under the ruler: green where a heavy part is in the render cache, orange where one isn't yet
@@ -1757,22 +2178,43 @@ class Timeline(QAbstractScrollArea):
         if not idxs or len(idxs) > 400:
             return
         if self._seg_proj is not self.p:
+            self._seg_old = {**self._seg_old, **self._seg_state}
             self._seg_proj, self._seg_state = self.p, {}
-        job = self.ed._render_job
+        step, total = vcache.seg_frames(self.p.fps) / self.p.fps, self.p.duration()
+        self._seg_want = idxs
+        self._work_out_segments(paint=False)
         for i in idxs:
-            st = self._seg_state.get(i)
-            if st is None or (st == "todo" and job is not None):
-                try:
-                    st = "none" if not vcache.heavy(self.p, i) else ("done" if vcache.cached(self.p, i) else "todo")
-                except Exception:  # noqa: BLE001
-                    st = "none"
-                self._seg_state[i] = st
+            st = self._seg_state.get(i) or self._seg_old.get(i, "none")
             if st == "none":
                 continue
-            s0, s1, _k, _n = vcache.seg_span(self.p, i)
-            x0, x1 = max(self.HEADER, self.x(s0)), self.x(s1)
+            x0, x1 = max(self.HEADER, self.x(i * step)), self.x(min(total, (i + 1) * step))
             col = QColor(70, 190, 110) if st == "done" else QColor(230, 150, 50)
             p.fillRect(QRectF(x0, 14, max(1.0, x1 - x0 - 1), 3), col)
+
+    def _work_out_segments(self, paint: bool = True):
+        """The render bar's states, 8 ms at a time (Phase 137: with 500 clips they held the window for 0.7 s after every
+        change); painted once all are known."""
+        until = time.monotonic() + 0.008
+        job = self.ed._render_job
+        if job is not None and job.get("done") != getattr(self, "_seg_job", None):     # (one more part is ready)
+            self._seg_job = job.get("done")
+            for i in [i for i, st in self._seg_state.items() if st == "todo"]:
+                self._seg_old[i] = self._seg_state.pop(i)
+        if self._seg_proj is not self.p:
+            return
+        for i in getattr(self, "_seg_want", ()):
+            if i in self._seg_state:
+                continue
+            if time.monotonic() > until:
+                self._seg_more.start()
+                return
+            try:
+                st = "none" if not vcache.heavy(self.p, i) else ("done" if vcache.cached(self.p, i) else "todo")
+            except Exception:  # noqa: BLE001
+                st = "none"
+            self._seg_state[i] = st
+        if paint:
+            self.viewport().update()
 
     def _header_buttons(self, tr, top, th) -> dict:
         y = top + 6
@@ -1785,8 +2227,8 @@ class Timeline(QAbstractScrollArea):
         p.save()
         p.setClipRect(0, self.RULER, self.HEADER, self.viewport().height() - self.RULER)
         for tr, top, th in rows:
-            p.fillRect(0, top, self.HEADER, th, QColor(theme.PANEL))
-            p.setPen(QColor(theme.BORDER))
+            p.fillRect(0, top, self.HEADER, th, QColor(theme.MEDIA_PANEL))
+            p.setPen(QColor(theme.MEDIA_BORDER))
             p.drawLine(self.HEADER - 1, top, self.HEADER - 1, top + th)
             p.drawLine(0, top + th - 1, self.HEADER, top + th - 1)
             p.setPen(QColor(theme.TEXT))
@@ -1830,7 +2272,7 @@ class Timeline(QAbstractScrollArea):
         kind = "audio" if tr.kind == "audio" else m.kind
         gen = m.generated
         base = QColor(CLIP_COLOURS.get(kind, CLIP_COLOURS["video"]))
-        if not gen and not os.path.exists(m.path):
+        if not gen and not self._is_there(m.path):
             base = QColor(150, 50, 50)                      # the file is missing
         if faint:
             base.setAlpha(70)
@@ -1856,11 +2298,17 @@ class Timeline(QAbstractScrollArea):
                 p.setPen(QColor(255, 255, 255, 200))
                 p.drawText(inner.adjusted(4, 0, -22, -2).toRect(), Qt.AlignBottom | Qt.AlignRight,
                            ss.pan_text(c.pan) if abs(c.pan) > 1e-3 else c.channels)
+        if inner.width() < 12 and not selected and not c.trans:   # (Phase 137: too narrow for a word or a dot)
+            p.setPen(QPen(QColor(0, 0, 0, 120), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(r)
+            return
         p.setPen(QColor(255, 255, 255, 230))
         label = m.label
         if gen:                                               # (Phase 54: what the title says)
             g = vtitles.look(m.kind, c.gen)
-            label = {"title": "T  " + str(g.get("text", "")).replace("\n", " "),
+            label = {"adjust": "Adjustment",
+                     "title": "T  " + str(g.get("text", "")).replace("\n", " "),
                      "shape": "◆  " + vtitles.SHAPES.get(g.get("shape"), "Shape"),
                      "color": "■  " + ("Gradient" if g.get("color2") else "Colour")}[m.kind]
             if m.kind == "color":
@@ -2073,12 +2521,105 @@ class Timeline(QAbstractScrollArea):
         nx = self.x(d["edge_t"])
         return QRectF(r.left(), r.top(), max(2.0, nx - r.left()), r.height())
 
+    # ---- the trim tool (Phase 137): the cut rolls, beside it one side ripples; a clip's upper half slips, its lower
+    # half slides
+    TRIMS = {"roll": "Roll", "ripple_out": "Ripple", "ripple_in": "Ripple", "slip": "Slip", "slide": "Slide"}
+
+    def trim_hit(self, pos: QPointF):
+        """(what, clip id) under the pointer for the trim tool, or None."""
+        row = self.row_at(pos.y())
+        if row is None or pos.x() < self.HEADER or row[0].locked:
+            return None
+        tr, top, th = row
+        x = pos.x()
+        cs = self.p.on_track(tr.id)
+        for i, c in enumerate(cs):
+            nxt = cs[i + 1] if i + 1 < len(cs) else None
+            if nxt is not None and abs(nxt.start - c.end) < 1e-6 and abs(x - self.x(c.end)) <= 4:
+                return "roll", c.id
+        c = next((c for c in cs if self.x(c.start) <= x <= self.x(c.end)), None)
+        if c is None:
+            return None
+        side = min(12.0, (self.x(c.end) - self.x(c.start)) / 4)
+        if x - self.x(c.start) <= side:
+            return "ripple_in", c.id
+        if self.x(c.end) - x <= side:
+            return "ripple_out", c.id
+        still = self.p.media_of(c).still
+        return ("slide" if pos.y() >= top + th / 2 or still else "slip"), c.id
+
+    @staticmethod
+    def do_trim(p: ve.Project, what: str, cid: str, dt: float) -> float:
+        """This trim by dt seconds on project p; how far it went."""
+        c = p.clip(cid)
+        if what == "roll":
+            return p.roll(cid, c.end + dt)
+        if what == "ripple_out":
+            return p.ripple_trim(cid, "out", c.end + dt)
+        if what == "ripple_in":
+            return p.ripple_trim(cid, "in", c.start + dt)
+        return p.slip(cid, -dt) if what == "slip" else p.slide(cid, dt)
+
+    def _trim_drag(self, d: dict, pos: QPointF):
+        real = self.ed.project
+        c = real.clip(d["clip"])
+        dt = (pos.x() - d["x"]) / self.pps
+        if d["op"] != "slip":
+            at = c.start if d["op"] in ("ripple_in", "slide") else c.end
+            dt += self.snapped([at + dt], ignore={g.id for g in real._same_edges(c)})
+        trial = real.copy()
+        try:
+            gone = self.do_trim(trial, d["op"], c.id, dt)
+        except ve.EditError as e:
+            self.ed.say(str(e), error=True)
+            return
+        d["dt"] = dt
+        self.trial = trial
+        n = round(gone * trial.fps)
+        self.ed.say(f"{self.TRIMS[d['op']]} {n:+d}")
+        f = trial.frame()
+        k = trial.clip(c.id)
+        if d["op"] == "slip":
+            a, b, la, lb = k.start, k.end - f / 2, "First", "Last"
+        elif d["op"] == "slide":
+            a, b, la, lb = k.start - f / 2, k.end, "Before", "After"
+        else:
+            cut = k.start if d["op"] == "ripple_in" else k.end
+            a, b, la, lb = cut - f / 2, cut, "Out", "In"
+        end = trial.duration()
+        self.ed.monitor.show_pair(trial, a if a >= 0 else None, b if b < end else None, la, lb)
+
     # ---- mouse
+    def marker_at(self, pos: QPointF) -> dict | None:
+        if pos.y() >= self.RULER or pos.x() < self.HEADER or pos.y() < 11:
+            return None
+        near = [k for k in self.p.markers if abs(self.x(k["t"]) - pos.x()) <= 6]
+        return min(near, key=lambda k: abs(self.x(k["t"]) - pos.x())) if near else None
+
+    def viewportEvent(self, e):
+        from PySide6.QtCore import QEvent
+        if e.type() == QEvent.ToolTip:                                      # (a marker's name)
+            from PySide6.QtWidgets import QToolTip
+            k = self.marker_at(QPointF(e.pos()))
+            QToolTip.showText(e.globalPos(), k["name"] or "Marker", self.viewport()) if k else QToolTip.hideText()
+            return True
+        return super().viewportEvent(e)
+
     def mousePressEvent(self, e):
         self.setFocus()
         pos = e.position()
+        if pos.y() < self.RULER and pos.x() >= self.HEADER:                 # (Phase 137: markers on the ruler)
+            k = self.marker_at(pos)
+            if e.button() == Qt.RightButton:
+                self.ed.marker_menu(k, self.t(pos.x()), self.viewport().mapToGlobal(pos.toPoint()))
+                return
+            if k is not None and e.button() == Qt.LeftButton:
+                self.drag = {"kind": "marker", "id": k["id"], "x": pos.x(), "active": False}
+                self.ed.set_playhead(k["t"], from_timeline=True)
+                return
         if pos.y() < self.RULER and pos.x() >= self.HEADER:                 # the ruler: move the playhead
             self.drag = {"kind": "scrub"}
+            self.ed.monitor.drag(True)                                     # (Phase 137: a picture at once, exact after)
             self.ed.set_playhead(self.t(pos.x()), from_timeline=True)
             return
         row = self.row_at(pos.y())
@@ -2131,6 +2672,13 @@ class Timeline(QAbstractScrollArea):
                 self.drag = {"kind": "vgain", "clip": c.id, "obj": None, "r": inner, "x": pos.x(), "y": pos.y(),
                              "g0": c.gain_db, "active": False}
                 return
+        if self.tool == "trim":
+            hit = self.trim_hit(pos)
+            if hit is not None:
+                self.set_selection(self.p.linked([hit[1]]))
+                self.ed.monitor.play(False)
+                self.drag = {"kind": "trimtool", "op": hit[0], "clip": hit[1], "x": pos.x(), "active": False}
+            return
         if self.tool == "razor":
             if c is not None:
                 at = self.p.q(self.t(pos.x()) + self.snapped([self.t(pos.x())]))
@@ -2186,6 +2734,17 @@ class Timeline(QAbstractScrollArea):
         if not d.get("active") and abs(pos.x() - d["x"]) < 3 and abs(pos.y() - d.get("y", pos.y())) < 3:
             return
         d["active"] = True
+        if d["kind"] == "marker":
+            t = self.t(pos.x())
+            d["t"] = self.p.q(t + self.snapped([t], ignore={d["id"]}))
+            self.trial = self.ed.project.copy()
+            self.trial.set_marker(d["id"], t=d["t"])
+            self.viewport().update()
+            return
+        if d["kind"] == "trimtool":
+            self._trim_drag(d, pos)
+            self.viewport().update()
+            return
         if d["kind"] in ("vkey", "vgain"):                                  # (Phase 57)
             c = self.p.clip(d["clip"])
             q = self.p.copy()
@@ -2236,7 +2795,18 @@ class Timeline(QAbstractScrollArea):
     def mouseReleaseEvent(self, e):
         d, self.drag = self.drag, None
         self.snap_line = None
+        self.ed.monitor.drag(False)
+        self.trial = None
         if not d:
+            return
+        if d["kind"] == "marker" and "t" in d:
+            self.ed.apply(lambda p: p.set_marker(d["id"], t=d["t"]), "Marker moved")
+            return
+        if d["kind"] == "trimtool":
+            self.ed.monitor.end_pair()
+            if d.get("dt"):
+                self.ed.apply(lambda p: self.do_trim(p, d["op"], d["clip"], d["dt"]), self.TRIMS[d["op"]])
+            self.viewport().update()
             return
         if d["kind"] == "vkey" and d.get("active") and "t" in d:
             cid, t, db, i = d["clip"], d["t"], d["db"], d["index"]
@@ -2253,11 +2823,27 @@ class Timeline(QAbstractScrollArea):
         self.viewport().update()
 
     def mouseDoubleClickEvent(self, e):
+        k = self.marker_at(e.position())
+        if k is not None:
+            self.drag = None
+            self.ed.edit_marker(k["id"])
+            return
+        if self.tool == "trim":
+            return
         c, _r = self.clip_at(e.position())
         if c is not None:
             self.ed.set_playhead(c.start)
 
     def _hover_cursor(self, pos: QPointF):
+        if self.tool == "trim":
+            hit = self.trim_hit(pos)
+            word = self.TRIMS[hit[0]] if hit else ""
+            self.viewport().setCursor({"Roll": Qt.SplitHCursor, "Ripple": Qt.SizeHorCursor, "Slip": Qt.OpenHandCursor,
+                                       "Slide": Qt.SizeAllCursor}.get(word, Qt.ArrowCursor))
+            if word != self._trim_word:
+                self._trim_word = word
+                self.ed.say(word)
+            return
         if self.tool == "razor" and pos.x() >= self.HEADER and pos.y() >= self.RULER:
             self.viewport().setCursor(Qt.SplitHCursor)
             return
@@ -2306,6 +2892,8 @@ class Timeline(QAbstractScrollArea):
         md = e.mimeData()
         if md.hasFormat(MIME) or md.hasUrls() or md.hasFormat(MIME_TRANS) or md.hasFormat(MIME_GEN):
             e.acceptProposedAction()
+            if md.hasUrls():
+                vhelper.warm()                                     # (30 Dec 2026: ready to read it when it is dropped)
 
     def dragMoveEvent(self, e):
         pos = e.position()
@@ -2314,6 +2902,8 @@ class Timeline(QAbstractScrollArea):
         if row is None or pos.x() < self.HEADER:
             self.drop_ghost = None
             self.drop_trans = None
+            if md.hasUrls():                          # (30 Dec 2026: beside the tracks – into the project's files)
+                e.acceptProposedAction()
             self.viewport().update()
             return
         if md.hasFormat(MIME_TRANS):                  # (Phase 54: onto the cut nearest the pointer)
@@ -2360,6 +2950,9 @@ class Timeline(QAbstractScrollArea):
                 e.acceptProposedAction()
             return
         if ghost is None:
+            if drops.files_in(md):
+                self.ed.take_files(drops.files_in(md))
+                e.acceptProposedAction()
             return
         tid, t, _d = ghost
         if md.hasFormat(MIME_GEN):
@@ -2367,7 +2960,7 @@ class Timeline(QAbstractScrollArea):
         elif md.hasFormat(MIME):
             self.ed.place_media(bytes(md.data(MIME)).decode().split(","), tid, t)
         elif md.hasUrls():
-            self.ed.import_files([u.toLocalFile() for u in md.urls() if u.isLocalFile()], place=(tid, t))
+            self.ed.take_files([u.toLocalFile() for u in md.urls() if u.isLocalFile()], place=(tid, t))
         e.acceptProposedAction()
 
     # ---- selection
@@ -2375,6 +2968,32 @@ class Timeline(QAbstractScrollArea):
         self.selected = set(ids)
         self.viewport().update()
         self.ed.selection_changed()
+
+
+class PasteDialog(QDialog):
+    """Which settings of the copied clip to paste (Phase 137); what it doesn't have can't be ticked."""
+
+    def __init__(self, have: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Paste attributes")
+        lay = QVBoxLayout(self)
+        self.boxes = {}
+        for k, label in ve.Project.ATTRIBUTES.items():
+            b = QCheckBox(label)
+            b.setEnabled(k in have)
+            b.setChecked(k in have)
+            lay.addWidget(b)
+            self.boxes[k] = b
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Paste")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        for b in self.boxes.values():
+            b.toggled.connect(lambda _on: bb.button(QDialogButtonBox.Ok).setEnabled(bool(self.chosen())))
+
+    def chosen(self) -> list[str]:
+        return [k for k, b in self.boxes.items() if b.isEnabled() and b.isChecked()]
 
 
 # ====================================================================== export dialog
@@ -2456,13 +3075,24 @@ class ExportDialog(QDialog):
 
 
 # ====================================================================== the editor
-class EditorTab(QWidget):
-    def __init__(self, settings: Settings, parent=None):
+class EditorTab(QWidget, Stepwise):
+    not_here = Signal(list)                     # 30 Dec 2026: dropped files the Editor can't use
+
+    def __init__(self, settings: Settings, parent=None, in_steps: bool = False):
+        """Phase 140 (freezes.log: 14 stops of 1.0–1.4 s on 26 Dec): the Editor is made in small steps. `in_steps`: only
+        the first one now, the others by `make_more()` – until `made` is True nothing else may use it."""
         super().__init__(parent)
+        if in_steps:
+            self.hide()                                            # (never shown half-made)
+        self.start_making(self._make(settings), in_steps)
+
+    def _make(self, settings: Settings):
         init_ui_relay()
         self.s = settings
         vcache.BASE = cache_dir()                                  # (Phase 58: proxies and the render cache)
         vtemplates.BASE = cache_dir()                              # (Phase 59: templates and presets)
+        self.keeper = vkeep.Keeper(cache_dir())                    # (Phase 137: autosave and the last ten versions)
+        self._unkept = 0.0
         self._proxy_q: list = []
         self._proxy_now = None
         self._proxy_pct: dict = {}
@@ -2474,7 +3104,8 @@ class EditorTab(QWidget):
         self.redo_stack: list[dict] = []
         self.dirty = False
         self.clipboard: list[dict] = []
-        self._thumbs: dict = {}
+        self._thumbs: dict = {}                    # (file, moment) -> its small picture; the ones used last stay
+        self._thumbs_made = 0                      # (counts up: the timeline is drawn again when one arrives)
         self._peaks: dict = {}
         self._pending: set = set()
         self._pool = ThreadPoolExecutor(max_workers=2)
@@ -2502,7 +3133,7 @@ class EditorTab(QWidget):
                            self.import_dialog, "Add media…")
         self.undo_b = tb("undo", "Undo (Ctrl+Z)", self.undo)
         self.redo_b = tb("redo", "Redo (Ctrl+Y)", self.redo)
-        self.export_b = QPushButton(theme.icon("export-variant", "#ffffff"), "Export…", objectName="primary")
+        self.export_b = QPushButton(theme.icon("export-variant", "ON_ACCENT"), "Export…", objectName="primary")
         self.export_b.setToolTip("Export (Ctrl+Enter)")
         self.export_b.clicked.connect(self.export_dialog)
         self.export_b.setFocusPolicy(Qt.NoFocus)
@@ -2531,6 +3162,9 @@ class EditorTab(QWidget):
         pm.addSeparator()
         pm.addAction(theme.icon("content-save-outline"), "Save (Ctrl+S)", self.save_project)
         pm.addAction(theme.icon("content-save-edit-outline"), "Save as…", lambda: self.save_project(as_new=True))
+        self.versions_menu = pm.addMenu(theme.icon("restore"), "Earlier versions")      # (Phase 137)
+        self.versions_menu.aboutToShow.connect(lambda: self._fill_versions(self.versions_menu))
+        self._fill_versions(self.versions_menu)
         pm.addSeparator()
         ex = self.otio_b.menu()
         ex.setTitle("Exchange with other editors")
@@ -2568,7 +3202,7 @@ class EditorTab(QWidget):
         # ---- bin
         self.bin = MediaBin(self)
         self.bin.itemDoubleClicked.connect(lambda it: self.place_media([it.data(Qt.UserRole)], None, None))
-        self.bin.files_dropped.connect(self.import_files)
+        self.bin.files_dropped.connect(self.take_files)
         self.bin.setContextMenuPolicy(Qt.CustomContextMenu)
         self.bin.customContextMenuRequested.connect(self._bin_menu)
         binw = QWidget()
@@ -2591,7 +3225,7 @@ class EditorTab(QWidget):
             return b
         self.play_b = mb("play", "Play / pause (Space)", self.toggle_play)
         self.play_b.setObjectName("playMain")                    # (Phase 89: the one big round button)
-        self.play_b.setIcon(theme.icon("play", "#ffffff"))
+        self.play_b.setIcon(theme.icon("play", "ON_ACCENT"))
         trans = QHBoxLayout()
         to_start = mb("skip-previous", "To the start (Home)", lambda: self.set_playhead(0))
         to_end = mb("skip-next", "To the end (End)", lambda: self.set_playhead(self.project.duration()))
@@ -2607,7 +3241,8 @@ class EditorTab(QWidget):
         trans.addStretch()
         zone = [mb("contain-start", "Zone start here (I)", lambda: self.set_zone(0)),
                 mb("contain-end", "Zone end here (O)", lambda: self.set_zone(1)),
-                mb("close-box-outline", "Clear the zone", lambda: self.set_zone(None))]
+                mb("close-box-outline", "Clear the zone", lambda: self.set_zone(None)),
+                mb("bookmark-plus-outline", "Marker here (M)", self.add_marker)]
         for w in zone:
             trans.addWidget(w)
         # (Phase 86: a narrow window – these go into the ⋯ menu, so the time and Play always show)
@@ -2621,6 +3256,7 @@ class EditorTab(QWidget):
         more_m.addAction(theme.icon("contain-start"), "Zone start here (I)", lambda: self.set_zone(0))
         more_m.addAction(theme.icon("contain-end"), "Zone end here (O)", lambda: self.set_zone(1))
         more_m.addAction(theme.icon("close-box-outline"), "Clear the zone", lambda: self.set_zone(None))
+        more_m.addAction(theme.icon("bookmark-plus-outline"), "Marker here (M)", self.add_marker)
         self.trans_more.setMenu(more_m)
         self.trans_more.hide()
         trans.addWidget(self.trans_more)
@@ -2658,9 +3294,29 @@ class EditorTab(QWidget):
         trans.addWidget(self.pop_b)
         self._overflow.append(self.pop_b)
         more_m.addAction(theme.icon("open-in-new"), "Pop out the picture", lambda: self.pop_b.click())
+        self.place_b = mb("dock-right", "Where the controls are", lambda: None)      # 30 Dec 2026 (the Colour page only)
+        self.place_b.setPopupMode(QToolButton.InstantPopup)
+        place_m = QMenu(self)
+        self.place_acts = {}
+        for key, icon, text in (("right", "dock-right", "Controls on the right"), ("below", "dock-bottom", "Controls below")):
+            a = place_m.addAction(theme.icon(icon), text, lambda key=key: self.set_colour_place(key))
+            a.setCheckable(True)
+            self.place_acts[key] = a
+        place_m.aboutToShow.connect(lambda: [a.setChecked(k == self.colour_place()) for k, a in self.place_acts.items()])
+        self.place_b.setMenu(place_m)
+        self.place_b.hide()
+        trans.addWidget(self.place_b)
+        self.big_b = mb("arrow-expand-all", "Big picture (`)", self.big_picture)
+        self.big_b.setCheckable(True)
+        trans.addWidget(self.big_b)
+        self.full_b = mb("fullscreen", "Full screen (Ctrl+`)", self.full_screen)       # 30 Dec 2026
+        trans.addWidget(self.full_b)
+        self._overflow.append(self.full_b)
+        more_m.addAction(theme.icon("fullscreen"), "Full screen (Ctrl+`)", self.full_screen)
         self.monitor.picked.connect(self._monitor_picked)
         self.monitor.activated.connect(self._monitor_activated)
         self.monitor.motion_done.connect(self._motion_from_monitor)
+        self.monitor.told.connect(self.say)                       # (Phase 137: "The preview was restarted")
         monw = QWidget()
         ml = QVBoxLayout(monw)
         ml.setContentsMargins(0, 0, 0, 0)
@@ -2673,24 +3329,59 @@ class EditorTab(QWidget):
         mon_row.setStretchFactor(0, 3)
         mon_row.setStretchFactor(1, 1)
         ml.addWidget(mon_row, 1)
+        from .frame_walk import FrameWalk
+        self.walk = FrameWalk(self)                               # 30 Dec 2026: frame by frame, where no timeline is
+        self.walk.hide()
+        ml.addWidget(self.walk)
         self.trans_bar = Squeeze(trans, compact=self._transport_compact)
         ml.addWidget(self.trans_bar)
+        self.under = QVBoxLayout()                                # (the clips of the Colour page, controls at the right)
+        ml.addLayout(self.under)
         self.monitor.painted.connect(self.scopes.show_frame)
+        yield
+
+        # Phase 140: the empty frames are put together first and everything is made inside them. Made the other way round,
+        # the clip's panel (330 controls) was styled again at each of the six frames it was put into – 0.6 of the 1.0 s.
+        self.left_stack = QStackedWidget()
+        self.right_stack = QStackedWidget()
+        top_split = QSplitter()
+        top_split.addWidget(self.left_stack)
+        top_split.addWidget(monw)
+        top_split.addWidget(self.right_stack)
+        top_split.setStretchFactor(1, 1)
+        top_split.setChildrenCollapsible(False)
+        self.top_split = top_split
+        self.bottom_stack = QStackedWidget()
+        main = QSplitter(Qt.Vertical)
+        main.addWidget(top_split)
+        main.addWidget(self.bottom_stack)
+        main.setStretchFactor(0, 3)
+        main.setStretchFactor(1, 2)
+        main.setChildrenCollapsible(False)
+        self.main_split = main
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.top_bar = Squeeze(top, [self.import_b])
+        lay.addWidget(self.top_bar)
+        lay.addWidget(main, 1)
+        yield
 
         # ---- properties
         self.props = QStackedWidget()
+        self.right_stack.addWidget(self.props)
         proj_scroll = QScrollArea()                                # (Phase 58: it grew – it scrolls)
         proj_scroll.setWidgetResizable(True)
         proj_scroll.setFrameShape(QFrame.NoFrame)
         proj_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        proj_scroll.setWidget(self._project_panel())
         self.props.addWidget(proj_scroll)
+        proj_scroll.setWidget(self._project_panel())
+        yield
         clip_scroll = QScrollArea()
         clip_scroll.setWidgetResizable(True)
         clip_scroll.setFrameShape(QFrame.NoFrame)
         clip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        clip_scroll.setWidget(self._clip_panel())
         self.props.addWidget(clip_scroll)
+        yield from self._clip_panel(clip_scroll)
         self.props.setMinimumWidth(352)        # (Phase 57: the clip panel fits without being cut; 86: its cards)
 
         # Phase 89 – the workspaces: what is left, right and under the picture changes with the job
@@ -2700,32 +3391,30 @@ class EditorTab(QWidget):
         self.text_panel = TextPanel(self)
         self.export_panel = ExportPanel(self)
         self.captions_panel = CaptionsPanel(self)
-        self.left_stack = QStackedWidget()
+        yield
         self.left_stack.addWidget(lib)
         self.left_stack.addWidget(self.mixer)
         self.left_stack.addWidget(self.captions_panel)
         self.colour_clips = ColourClips(self)
         self.left_stack.addWidget(self.colour_clips)
-        self.right_stack = QStackedWidget()
-        self.right_stack.addWidget(self.props)
         for w in (self.audio_panel, self.text_panel, self.export_panel):
             self.right_stack.addWidget(scroll(w))
+        self.colour_side = QWidget()                               # (30 Dec 2026: the colour controls right of the picture)
+        side_lay = QVBoxLayout(self.colour_side)
+        side_lay.setContentsMargins(0, 0, 0, 0)
+        self.colour_side_scroll = scroll(self.colour_side)
+        self.right_stack.addWidget(self.colour_side_scroll)
         self.right_stack.setMinimumWidth(352)
-        top_split = QSplitter()
-        top_split.addWidget(self.left_stack)
-        top_split.addWidget(monw)
-        top_split.addWidget(self.right_stack)
-        top_split.setStretchFactor(1, 1)
-        top_split.setSizes([284, 622, 352])
-        top_split.setChildrenCollapsible(False)
-        self.top_split = top_split
+        yield
 
         # ---- timeline + its toolbar
         self.timeline = Timeline(self)
         self.tools = QButtonGroup(self)
         sel_b = tb("cursor-default-outline", "Select and move (S)", lambda: self.set_tool("select"), "Select")
         razor_b = tb("content-cut", "Razor (X)", lambda: self.set_tool("razor"), "Razor")
-        for b in (sel_b, razor_b):
+        trim_b = tb("arrow-split-vertical", "Trim: roll, ripple, slip, slide (T)", lambda: self.set_tool("trim"), "Trim")
+        self.trim_tool_b = trim_b
+        for b in (sel_b, razor_b, trim_b):
             b.setCheckable(True)
             self.tools.addButton(b)
         sel_b.setChecked(True)
@@ -2782,7 +3471,7 @@ class EditorTab(QWidget):
         self.render_b = render_b
         ready.needs(render_b, self._has_clips, "Add a clip to the timeline first")
         tl_bar = QHBoxLayout()
-        for w in (sel_b, razor_b, self.snap_b, split_b, ripple_b, track_b, smart_b, sound_b, render_b):
+        for w in (sel_b, razor_b, trim_b, self.snap_b, split_b, ripple_b, track_b, smart_b, sound_b, render_b):
             tl_bar.addWidget(w)
         tl_bar.addSpacing(8)
         self.chips = QHBoxLayout()                      # Phase 89: what the whole project has (a click goes there)
@@ -2797,7 +3486,7 @@ class EditorTab(QWidget):
             tl_bar.addWidget(w)
         self.status.setMinimumWidth(0)
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # (a long message never widens it)
-        self.tl_bar = Squeeze(tl_bar, [sel_b, razor_b, self.snap_b, split_b, ripple_b, track_b, smart_b, sound_b,
+        self.tl_bar = Squeeze(tl_bar, [sel_b, razor_b, trim_b, self.snap_b, split_b, ripple_b, track_b, smart_b, sound_b,
                                        render_b, fit_b])
         tlw = QWidget()
         tll = QVBoxLayout(tlw)
@@ -2814,7 +3503,7 @@ class EditorTab(QWidget):
         self.ex_prog = QProgressBar()
         self.ex_prog.setMaximumHeight(14)
         self.ex_stop = QPushButton("Stop")
-        self.ex_stop.clicked.connect(lambda: self._export_stop and self._export_stop.set())
+        self.ex_stop.clicked.connect(self._stop_export)
         self.ex_open = QPushButton(theme.icon("open-in-app"), "Open")
         self.ex_folder = QPushButton(theme.icon("folder-open-outline"), "Show in folder")
         for w in (self.ex_label, self.ex_prog, self.ex_stop, self.ex_open, self.ex_folder):
@@ -2824,24 +3513,15 @@ class EditorTab(QWidget):
         self.ex_open.clicked.connect(lambda: self._open_export(False))
         self.ex_folder.clicked.connect(lambda: self._open_export(True))
 
-        self.colour_dock = ColourDock(self)
-        self.bottom_stack = QStackedWidget()
         self.bottom_stack.addWidget(tlw)
+        self.colour_dock = ColourDock(self)
         self.bottom_stack.addWidget(self.colour_dock)
-        main = QSplitter(Qt.Vertical)
-        main.addWidget(top_split)
-        main.addWidget(self.bottom_stack)
-        main.setStretchFactor(0, 3)
-        main.setStretchFactor(1, 2)
-        main.setSizes([430, 330])
-        main.setChildrenCollapsible(False)
-        self.main_split = main
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.top_bar = Squeeze(top, [self.import_b])
-        lay.addWidget(self.top_bar)
-        lay.addWidget(main, 1)
         lay.addWidget(self.ex_bar)
+        top_split.setSizes([284, 622, 352])
+        main.setSizes([430, 330])
+        yield
+        theme.style_lists(self)
+        yield
 
         # ---- keys (Kdenlive's where it has them; Phase 63: changeable in Settings → Help & tips)
         from .. import app_keys as ak
@@ -2849,6 +3529,8 @@ class EditorTab(QWidget):
         def key(action, fn, widget=None, ctx=Qt.WidgetWithChildrenShortcut):
             ak.bind(widget or self, self.s, action, fn, ctx)
         key("editor.play", self.toggle_play)
+        key("editor.big_picture", lambda: self.big_picture(not self.big))
+        key("editor.full_screen", self.full_screen)
         key("editor.undo", self.undo)
         key("editor.redo", self.redo)
         key("editor.save", self.save_project)
@@ -2868,6 +3550,14 @@ class EditorTab(QWidget):
             key("editor.end", lambda: self.set_playhead(self.project.duration()), w)
             key("editor.zone_in", lambda: self.set_zone(0), w)
             key("editor.zone_out", lambda: self.set_zone(1), w)
+            key("editor.shuttle_back", lambda: self.shuttle(-1), w)             # (Phase 137)
+            key("editor.shuttle_stop", lambda: self.shuttle(0), w)
+            key("editor.shuttle_fwd", lambda: self.shuttle(1), w)
+            key("editor.marker", self.add_marker, w)
+            key("editor.marker_prev", lambda: self.jump_marker(-1), w)
+            key("editor.marker_next", lambda: self.jump_marker(1), w)
+        key("editor.tool_trim", lambda: self.set_tool("trim"), self.timeline)
+        key("editor.paste_attributes", self.paste_attributes, self.timeline)
         key("editor.delete", lambda: self.delete_selected(False), self.timeline)
         key("editor.ripple_delete", lambda: self.delete_selected(True), self.timeline)
         key("editor.cut", self.split_at_playhead, self.timeline)
@@ -2895,7 +3585,7 @@ class EditorTab(QWidget):
         self._fx_making: set = set()
         self._meters_live = False
         self._autosave_timer = QTimer(self, singleShot=True, interval=3000)
-        self._autosave_timer.timeout.connect(self._autosave)
+        self._autosave_timer.timeout.connect(lambda: self._autosave(wait=False))
         self.sound_b.hide()                                        # (Phase 89: in the Audio workspace)
         self.refresh(rebuild=False)
 
@@ -2911,6 +3601,7 @@ class EditorTab(QWidget):
         f.addRow(self.proj_smart)
         f.addRow(QLabel("<b>Project</b>"))
         self.p_size = QComboBox()
+        self.p_size.setMinimumWidth(90)                    # (Phase 142: its long names pushed the panel past the window)
         for label, pw, ph in SIZES:
             self.p_size.addItem(label, (pw, ph))
         self.p_size.addItem("Other…", "other")
@@ -2938,33 +3629,155 @@ class EditorTab(QWidget):
         """Edit · Colour · Audio · Text & captions · Export – the same project, the panels for one job."""
         if ws not in ("edit", "colour", "audio", "text", "export"):
             return
+        if ws == "colour":
+            vhelper.warm()                                         # (Phase 137: its small pictures come from a helper)
         if ws == "export" and not self.project.clips:
             self.say("Add a clip to the timeline first", error=True)
             self.ws_bar.set_current(self.workspace)
             return
+        self.big_picture(False)
         old = self.workspace
         if not hasattr(self, "_ws_sizes"):
             self._ws_sizes = {}
-        self._ws_sizes[old] = (self.top_split.sizes(), self.main_split.sizes())
+        self._ws_sizes[self._size_key(old)] = (self.top_split.sizes(), self.main_split.sizes())
         self.workspace = ws
         self.ws_bar.set_current(ws)
+        self._lay_out(ws, ws != old)
+        if ws == "colour" and not self._grade_ids():            # (Colour: a clip to work on)
+            pics = [c for c in self.project.clips if self.project.track(c.track).kind == "video"
+                    and not self.project.media_of(c).generated]
+            here = [c for c in pics if c.start <= self.playhead < c.end] or pics
+            if here:
+                self.colour_clips.strip._pick(here[0].id)
+        if old != ws:
+            self.say("")
+        self._spaces_refresh()
+
+    # ---- 30 Dec 2026 (his choice): the colour controls right of the picture or below it; one key for a big picture
+    big = False
+
+    def colour_place(self) -> str:
+        return "below" if getattr(self.s, "editor_colour_place", "right") == "below" else "right"
+
+    def set_colour_place(self, place: str) -> None:
+        if place not in ("right", "below") or place == self.colour_place():
+            return
+        self.big_picture(False)
+        sizes = (self.top_split.sizes(), self.main_split.sizes())
+        if self.workspace == "colour":
+            self.__dict__.setdefault("_ws_sizes", {})[self._size_key("colour")] = sizes
+        self.s.editor_colour_place = place
+        from .. import config
+        config.save(self.s)
+        if self.workspace == "colour":
+            self._lay_out("colour", True)
+            self._spaces_refresh()
+
+    def _size_key(self, ws: str) -> str:
+        return f"colour {self.colour_place()}" if ws == "colour" else ws
+
+    def big_picture(self, on: bool | None = None) -> None:
+        """Only the picture and its buttons; again: every panel as it was."""
+        on = self.big_b.isChecked() if on is None else bool(on)
+        if on != self.big:
+            self.big = on
+            panels = (self.left_stack, self.right_stack, self.bottom_stack, self.scopes) + (
+                (self.colour_clips,) if self.under.count() else ())
+            if on:
+                self._put_away = ([w for w in panels if not w.isHidden()], self.top_split.sizes(), self.main_split.sizes())
+                for w in panels:
+                    w.hide()
+            else:
+                shown, top, main = self._put_away
+                for w in shown:
+                    w.show()
+                self.top_split.setSizes(top)
+                self.main_split.setSizes(main)
+        self.big_b.setChecked(self.big)
+        self._walk_shown()
+
+    def _walk_shown(self) -> None:
+        """The frame slider stands under the picture where the timeline isn't: on the Colour page and in the big picture."""
+        self.walk.whole = self.workspace != "colour"
+        self.walk.setVisible(self.workspace == "colour" or self.big)
+        self.walk.refresh()
+
+    # ---- 30 Dec 2026: the picture on the whole screen
+    _full = None
+
+    def full_screen(self) -> None:
+        """Ctrl+` as in Premiere, Ctrl+F as in DaVinci: the picture alone; the same key, Esc or a double-click: back."""
+        if self._full is not None:
+            self._full.close()
+            return
+        from PySide6.QtWidgets import QApplication
+        from .. import app_keys as ak
+        from .frame_walk import FullScreen
+        if getattr(self, "_pop", None) is not None:                # (in its own window: that one comes back first)
+            self._pop.close()
+        QApplication.sendPostedEvents()
+        self._full_at = self.mon_row.indexOf(self.monitor), self.mon_row.sizes()
+        win = self._full = FullScreen(self)
+        self._full_hint = QLabel("The picture is on the whole screen – Esc brings it back", objectName="hint",
+                                 alignment=Qt.AlignCenter)
+        self.mon_row.insertWidget(self._full_at[0], self._full_hint)
+        win.take(self.monitor)
+        for action, fn in (("editor.full_screen", win.close), ("editor.play", self.toggle_play), ("editor.undo", self.undo),
+                           ("editor.redo", self.redo)):                 # (← →, J K L, Home, End … came along with the picture)
+            ak.bind(win, self.s, action, fn, Qt.WindowShortcut)
+        QShortcut(QKeySequence(Qt.Key_Escape), win, activated=win.close, context=Qt.WindowShortcut)
+        here = self.window().screen()
+        if here is not None:
+            win.setGeometry(here.geometry())
+        win.showFullScreen()
+        win.activateWindow()
+        self.monitor.setFocus()
+        win.wake()
+
+    def _full_closed(self) -> None:
+        if self._full is None:
+            return
+        win, self._full = self._full, None
+        win.give_back()
+        at, sizes = self._full_at
+        self.mon_row.insertWidget(at, self.monitor)
+        self._full_hint.setParent(None)
+        self._full_hint.deleteLater()
+        self.monitor.show()
+        self.mon_row.setSizes(sizes)
+        self.window().activateWindow()
+        self.monitor.setFocus()
+        self._update_tc()
+
+    def _lay_out(self, ws: str, moved: bool) -> None:
+        """What is left, right and under the picture in this workspace, in the sizes you left it."""
+        side = ws == "colour" and self.colour_place() == "right"
         self._arrange(ws)
-        left = {"edit": 0, "audio": 1, "text": 2, "colour": 3}.get(ws)
+        left = {"edit": 0, "audio": 1, "text": 2, "colour": None if side else 3}.get(ws)
         self.left_stack.setVisible(left is not None)
         if left is not None:
             self._stack_show(self.left_stack, left)
-        right = {"edit": 0, "audio": 1, "text": 2, "export": 3}.get(ws)
+        right = {"edit": 0, "audio": 1, "text": 2, "export": 3, "colour": 4 if side else None}.get(ws)
         self.right_stack.setVisible(right is not None)
         if right is not None:
             self._stack_show(self.right_stack, right)
-        self.bottom_stack.setVisible(ws != "export")
-        self.bottom_stack.setCurrentIndex(1 if ws == "colour" else 0)
+        self.bottom_stack.setVisible(ws != "export" and not side)
+        self._stack_show(self.bottom_stack, 1 if ws == "colour" and not side else 0)
+        self.colour_clips.setVisible(True)
+        self.place_b.setVisible(ws == "colour")
+        self.place_b.setIcon(theme.icon("dock-right" if side else "dock-bottom"))
         self.sound_b.setVisible(ws == "audio")
+        self.monitor.canvas.caption_room = ws == "text"          # (30 Dec 2026: on a tall video – where captions may stand)
+        self.monitor.canvas.update()
         self.export_b.setVisible(ws != "export")
         if ws != "colour":
             self.colour_clips.stop_split()                     # (Phase 90: the split is Colour's)
         if getattr(self, "scopes_b", None) is not None:
-            if ws == "colour" and not self.scopes_b.isChecked():
+            if side and getattr(self, "_scopes_auto", False):      # (the room is the picture's: Scopes shows them)
+                self._scopes_auto = False
+                self.scopes_b.setChecked(False)
+                self._scopes_toggled()
+            elif ws == "colour" and not side and not self.scopes_b.isChecked():
                 self._scopes_auto = True
                 self.scopes_b.setChecked(True)
                 self._scopes_toggled()
@@ -2976,27 +3789,23 @@ class EditorTab(QWidget):
             self.export_panel.refresh()
             self.right_stack.setMinimumWidth(380)
         else:
-            self.right_stack.setMinimumWidth(352)
-        if ws == "colour" and not self._grade_ids():            # (Colour: a clip to work on)
-            pics = [c for c in self.project.clips if self.project.track(c.track).kind == "video"
-                    and not self.project.media_of(c).generated]
-            here = [c for c in pics if c.start <= self.playhead < c.end] or pics
-            if here:
-                self.colour_clips.strip._pick(here[0].id)
-        if ws in self._ws_sizes:                                   # (as you left it)
-            top, main = self._ws_sizes[ws]
+            self.right_stack.setMinimumWidth(320 if side else 352)
+        key = self._size_key(ws)
+        sizes = self.__dict__.setdefault("_ws_sizes", {})
+        if key in sizes:                                           # (as you left it)
+            top, main = sizes[key]
         else:
             total = max(600, sum(self.top_split.sizes()))
-            side = {"colour": (200, 0), "export": (0, 390)}.get(ws, (284, 352))
-            top = [side[0], total - side[0] - side[1], side[1]]
+            wide = {"colour": (0, 330) if side else (200, 0), "export": (0, 390)}.get(ws, (284, 352))
+            top = [wide[0], total - wide[0] - wide[1], wide[1]]
             main = self.main_split.sizes()
-        if ws != old:
+            if ws == "colour" and not side:                        # (the picture first: the rest takes what it needs)
+                need = self.bottom_stack.currentWidget().sizeHint().height()
+                main = [max(200, sum(main) - need), need]
+        if moved:
             self.top_split.setSizes(top)
             if sum(main) > 0:
                 self.main_split.setSizes(main)
-        if old != ws:
-            self.say("")
-        self._spaces_refresh()
 
     @staticmethod
     def _stack_show(stack, i: int):
@@ -3010,32 +3819,73 @@ class EditorTab(QWidget):
         stack.setCurrentIndex(i)
         stack.updateGeometry()
 
-    def _lay_spins(self, wide: bool) -> None:
-        """The colour numbers: two a row with the strength beside the look (the Colour workspace), one a row with
-        the strength among them (beside the picture, where the panel is narrow)."""
-        grid = self._spins_grid
-        keys = [k for k in self.g_spins if k != "lut_mix"]
-        if wide:
-            self._look_row.insertWidget(1, self.g_spins["lut_mix"])
-        else:
-            keys = ["lut_mix"] + keys
-        for i, k in enumerate(keys):
-            grid.addWidget(self.g_spins[k], i // 2 if wide else i, i % 2 if wide else 0)
+    def _lay_spins(self, wide: int) -> None:
+        """The colour sliders: one a row under "Light" and "Colour" (0: beside the picture), or `wide` columns read
+        downwards (below it)."""
+        grid, rows = self._spins_grid, list(self.g_rows.values())
+        if not wide:
+            grid.addWidget(self.colour_title, 4, 0)
+        self.colour_title.setVisible(not wide)
+        for i, row in enumerate(rows):
+            deep = -(-len(rows) // wide) if wide else 0
+            grid.addWidget(row, *((i % deep, i // deep) if wide else (i + (i > 3), 0)))
+        grid.setHorizontalSpacing(24 if wide else 6)
 
     def _arrange(self, ws: str):
         """The controls that two places share move to where the workspace shows them."""
         from PySide6.QtWidgets import QBoxLayout
-        if ws == "colour":
+        place = "" if ws != "colour" else self.colour_place()
+        was = getattr(self, "_folds_of", "edit")
+        folds = self.__dict__.setdefault("_folds", {"right": (True, False, False, False)})      # (which parts are open, for each place)
+        folds[was] = tuple(p.is_open() for p in self.colour_parts[1:])
+        self._folds_of = place or "edit"
+        low = place == "below" and self.height() < LOW_SCREEN
+        if place == "below":
             if self.colour_box.parent() is not self.colour_dock:
                 self.colour_dock.holder.addWidget(self.colour_box, 1)
             self.colour_lay.setDirection(QBoxLayout.LeftToRight)
-            self.g_curve.setFixedHeight(150)
-            self._lay_spins(True)                                           # (Phase 90: room for two a row)
-        elif self.colour_box.parentWidget() is not self.colour_page:
-            self.colour_holder.addWidget(self.colour_box)
-            self.colour_lay.setDirection(QBoxLayout.TopToBottom)
-            self.g_curve.setFixedHeight(190)
-            self._lay_spins(False)
+            self.g_curve.setFixedHeight(112 if low else 150)
+            self._lay_spins(3 if low else 2)
+        else:
+            home, inside = (self.colour_side.layout(), self.colour_side) if place else (self.colour_holder, self.colour_page)
+            if self.colour_box.parentWidget() is not inside:
+                home.addWidget(self.colour_box)
+                self.colour_lay.setDirection(QBoxLayout.TopToBottom)
+                self.g_curve.setFixedHeight(190)
+                self._lay_spins(0)
+        if not place and self.colour_scope != "clip":
+            self.set_colour_scope("clip")                             # (the Edit page changes the clip itself)
+        self.one_colour.pick_b.setChecked(False)
+        self.one_colour.lay_rows(2 if low else 1)
+        row = self.colour_dock.tab_row
+        if low:
+            row.insertWidget(0, self.scope_box)
+            row.insertWidget(1, self.auto_b)
+            row.addWidget(self.colour_reset)
+        else:
+            self._scope_row.addWidget(self.scope_box)
+            self._auto_row.addWidget(self.auto_b, 1)
+            self._auto_row.addWidget(self.colour_reset)
+        self.scope_box.setVisible(bool(place))
+        self.light_title.setVisible(not low)
+        self.light_title.setText("Light and colour" if place == "below" else "Light")
+        self.colour_parts[0].setVisible(True)
+        for part, on in zip(self.colour_parts[1:], folds.get(self._folds_of, (True,) * 4)):
+            part.setVisible(True)
+            part.open(on)
+            part.bare(low)
+        for i, n in enumerate((2, 1, 1, 1, 1, 0) if place == "below" else (0, 0, 0, 0, 0, 1)):
+            self.colour_lay.setStretch(i, n)
+        self.colour_dock.show_parts(low)
+        if place == "below" and self.left_stack.indexOf(self.colour_clips) < 0:
+            self.colour_clips.lie(False)
+            self.left_stack.addWidget(self.colour_clips)
+        elif place == "right" and self.under.indexOf(self.colour_clips) < 0:
+            self.colour_clips.lie(True)
+            self.under.addWidget(self.colour_clips)
+        elif not place and self.under.count():                        # (its row is Colour's own)
+            self.colour_clips.lie(False)
+            self.left_stack.addWidget(self.colour_clips)
         for page, panel, want, key in ((self.sound_page, self.audio_panel, "audio", "sound"),
                                        (self.text_page, self.text_panel, "text", "text")):
             if ws == want:
@@ -3047,6 +3897,7 @@ class EditorTab(QWidget):
 
     def _spaces_refresh(self):
         ws = getattr(self, "workspace", "edit")
+        self._walk_shown()
         if ws == "colour":
             self.colour_dock.refresh()
             self.colour_clips.refresh()
@@ -3146,8 +3997,8 @@ class EditorTab(QWidget):
         win.finished.connect(back)
         win.show()
 
-    def _clip_panel(self) -> QWidget:
-        """Phase 89 – the picked clip: its name, "On this clip" (everything on it, with dots), then folding sections
+    def _clip_panel(self, scroll: QScrollArea):
+        """(Phase 140: made inside `scroll`, a few sections at a time.) Phase 89 – the picked clip: its name, "On this clip" (everything on it, with dots), then folding sections
         (the owner: the panel was 2,700 pixels tall – now only what is opened takes room)."""
         from .clip_fixes import ClipFixes                 # (Phase 86: one-click fixes and the Smart tools)
         from .editor_parts import OnThisClip, Section
@@ -3155,6 +4006,7 @@ class EditorTab(QWidget):
         v = QVBoxLayout(w)
         v.setContentsMargins(2, 2, 6, 8)
         v.setSpacing(8)
+        scroll.setWidget(w)
         self.c_thumb = QLabel()
         self.c_thumb.setFixedSize(60, 34)
         self.c_thumb.setScaledContents(True)
@@ -3209,37 +4061,53 @@ class EditorTab(QWidget):
                     lab.hide()
                     break
             return box
-        gain = QFormLayout()
-        gain.setContentsMargins(0, 0, 0, 0)
-        gain.addRow("Volume", self.c_gain)
-        gain.addRow("", self.c_gain_s)
-        self.sound_holder = QVBoxLayout()                   # (Audio moves these to its own panel and back)
-        self.sound_page = body(gain, inner(self._sound_box()), inner(self._fades_box()), layout=self.sound_holder)
-        self.colour_holder = QVBoxLayout()
-        to_colour = QPushButton(theme.icon("palette-outline"), "Open the Colour workspace")
-        to_colour.clicked.connect(lambda: self.show_workspace("colour"))
-        self.colour_page = body(to_colour, inner(self._colour_box()), layout=self.colour_holder)
-        self.text_holder = QVBoxLayout()
-        self.text_page = body(inner(self._gen_box()), layout=self.text_holder)
         rows = QHBoxLayout()
         rows.addWidget(dele)
         rows.addWidget(rip)
         self.sections: dict[str, Section] = {}
-        for key, title, icon, widget, open_ in (
-                ("fixes", "One-click fixes", "auto-fix", body(inner(self.fixes)), True),
-                ("text", "Title", "format-title", self.text_page, True),
-                ("motion", "Motion", "arrow-all", body(inner(self._motion_box())), False),
-                ("speed", "Speed", "speedometer", body(inner(self._speed_box())), False),
-                ("colour", "Colour", "palette-outline", self.colour_page, False),
-                ("sound", "Voice & sound", "volume-high", self.sound_page, False),
-                ("transition", "Transition in", "transition", body(inner(self._trans_box())), False),
-                ("clip", "File & place", "file-video-outline", body(self.c_file, self.c_times, self.c_link, rows),
-                 False)):
-            sec = Section(key, title, icon, widget, open_)
+        yield
+
+        def fixes():
+            return body(inner(self.fixes))
+
+        def text():
+            self.text_holder = QVBoxLayout()
+            self.text_page = body(inner(self._gen_box()), layout=self.text_holder)
+            return self.text_page
+
+        def colour():
+            self.colour_holder = QVBoxLayout()
+            to_colour = QPushButton(theme.icon("palette-outline"), "Open the Colour workspace")
+            to_colour.clicked.connect(lambda: self.show_workspace("colour"))
+            self.colour_page = body(to_colour, inner(self._colour_box()), layout=self.colour_holder)
+            return self.colour_page
+
+        def sound():
+            gain = QFormLayout()
+            gain.setContentsMargins(0, 0, 0, 0)
+            gain.addRow("Volume", self.c_gain)
+            gain.addRow("", self.c_gain_s)
+            self.sound_holder = QVBoxLayout()               # (Audio moves these to its own panel and back)
+            self.sound_page = body(gain, inner(self._sound_box()), inner(self._fades_box()), layout=self.sound_holder)
+            return self.sound_page
+
+        for key, title, icon, make, open_ in (
+                ("fixes", "One-click fixes", "auto-fix", fixes, True),
+                ("text", "Title", "format-title", text, True),
+                ("motion", "Motion", "arrow-all", lambda: body(inner(self._motion_box())), False),
+                ("speed", "Speed", "speedometer", lambda: body(inner(self._speed_box())), False),
+                ("colour", "Colour", "palette-outline", colour, False),
+                ("sound", "Voice & sound", "volume-high", sound, False),
+                ("transition", "Transition in", "transition", lambda: body(inner(self._trans_box())), False),
+                ("clip", "File & place", "file-video-outline",
+                 lambda: body(self.c_file, self.c_times, self.c_link, rows), False)):
+            inside = make()
+            yield                                           # (Phase 140: Title alone was 148 ms on his PC)
+            sec = Section(key, title, icon, inside, open_)
             self.sections[key] = sec
             v.addWidget(sec)
+            yield
         v.addStretch(1)
-        return w
 
     def open_section(self, key: str):
         """Phase 89: show a section's controls (a click on a dot or on a line of "On this clip")."""
@@ -3904,7 +4772,7 @@ class EditorTab(QWidget):
         ids = [i for i in self.timeline.selected if any(c.id == i for c in self.project.clips)]
         for i in ids:
             c = self.project.clip(i)
-            if self.project.media_of(c).generated:
+            if self.project.media_of(c).generated and self.project.media_of(c).kind != "adjust":
                 return c
         return None
 
@@ -4310,7 +5178,8 @@ class EditorTab(QWidget):
         m.addAction(theme.icon("tune-vertical"), "Mixer", lambda: self.show_workspace("audio"))
         m.addAction(theme.icon("microphone-outline"), "Record a voice-over…", self.voice_over)
         m.addSeparator()
-        for mode, icon, text in (("duck", "music-note-off-outline", "Turn the music down under speech…"),
+        for mode, icon, text in (("mix", "auto-fix", "Mix in one click…"),                           # (30 Dec 2026)
+                                 ("duck", "music-note-off-outline", "Turn the music down under speech…"),
                                  ("sync", "align-horizontal-left", "Line up the selected clips by their sound…"),
                                  ("normalize", "equalizer-outline", "Make the selected clips equally loud…"),
                                  ("loudness", "gauge", "Loudness of the timeline…")):
@@ -4343,6 +5212,8 @@ class EditorTab(QWidget):
             dlg.n_target.setCurrentIndex(max(0, dlg.n_target.findData(preset["target"])))
         self._smart_dialog = dlg
         dlg.open()
+        if mode == "mix":                                    # (nothing to choose: it listens at once)
+            dlg.start()
         return dlg
 
     def voice_over(self):
@@ -4663,6 +5534,8 @@ class EditorTab(QWidget):
         stop = threading.Event()
         self._render_job = {"stop": stop, "auto": which == "auto", "total": len(idxs), "done": 0}
         job = self._render_job
+        from .. import timeleft
+        left = timeleft.TimeLeft()
         if not job["auto"]:
             self.say(f"Rendering {len(idxs)} part(s)…")
 
@@ -4672,9 +5545,12 @@ class EditorTab(QWidget):
                 job["done"] = k
                 ui(self.timeline.viewport().update)
             pct = int(done / max(1, total) * 100)
-            if pct != job.get("pct"):
-                job["pct"] = pct
-                ui(lambda: self.render_b.setText(f"Render {pct} %"))
+            left.feed(done / max(1, total))
+            sec = left.seconds()
+            text = f"Render {pct} %" + (f" · {timeleft.say(sec).replace('about ', '')}" if sec is not None and pct < 100 else "")
+            if text != job.get("text"):
+                job["text"] = text
+                ui(lambda: self._render_job is job and self.render_b.setText(text))
 
         def work():
             return vcache.render_segments(p, idxs, stop, prog)
@@ -4991,14 +5867,15 @@ class EditorTab(QWidget):
         name = name or self._ask_name("Save this colour as a look")
         if not name:
             return ""
-        vtemplates.save_preset("colour", name, self.project.clip(ids[0]).grade)
+        vtemplates.save_preset("colour", name, self.project.scope_grade(ids[0], self.colour_scope))
         self.say(f"Colour look saved: {name}")
         return name
 
     def apply_colour_preset(self, name: str, grade: dict):
         ids = self._grade_ids()
         if ids:
-            self.apply(lambda p: (p.set_grade(ids, None), p.set_grade(ids, grade)), f"Colour look: {name}")
+            scope = self.colour_scope
+            self.apply(lambda p: (p.set_grade(ids, None, scope), p.set_grade(ids, grade, scope)), f"Colour look: {name}")
 
     def save_title_preset(self, name: str = "") -> str:
         c = self._gen_clip()
@@ -5055,6 +5932,8 @@ class EditorTab(QWidget):
         """Phase 89: three parts – light & colour, the wheels, the curves – one under the other beside the picture
         (Edit), side by side under it (the Colour workspace)."""
         from PySide6.QtWidgets import QBoxLayout
+
+        from .editor_parts import MidSlider, SlideRow
         box = QFrame(objectName="card")
         self.colour_lay = QBoxLayout(QBoxLayout.TopToBottom, box)
         self.colour_lay.setContentsMargins(8, 6, 8, 8)
@@ -5062,14 +5941,47 @@ class EditorTab(QWidget):
         part1 = QWidget()
         f = QVBoxLayout(part1)
         f.setContentsMargins(0, 0, 0, 0)
-        f.setSpacing(6)
-        reset = QPushButton(theme.icon("restore", theme.ACCENT), "Reset colour", objectName="linkButton")
+        f.setSpacing(4)
+        self.colour_reset = reset = QPushButton(theme.icon("restore", theme.ACCENT), "Reset colour", objectName="linkButton")
         reset.clicked.connect(lambda: self._grade_apply(None, "Colour reset"))
+        self.scope_box = QFrame(objectName="wsBar")
+        sb = QHBoxLayout(self.scope_box)
+        sb.setContentsMargins(3, 3, 3, 3)
+        sb.setSpacing(2)
+        self.scope_b = {}
+        grp = QButtonGroup(self)
+        for k, text in SCOPES.items():
+            b = QToolButton(objectName="wsButton")
+            b.setText(text)
+            b.setCheckable(True)
+            b.setChecked(k == "clip")
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _c=False, k=k: self.set_colour_scope(k))
+            grp.addButton(b)
+            sb.addWidget(b, 1)
+            self.scope_b[k] = b
+        self.scope_l = QLabel(objectName="hint")
+        self.scope_l.setWordWrap(True)
+        self.scope_l.hide()
+        self.auto_b = QPushButton(theme.icon("auto-fix"), "Auto")
+        self.auto_b.setToolTip("Put light and colour right")
+        self.auto_b.clicked.connect(lambda: self.auto_colour())
+        self._scope_row, self._auto_row = QVBoxLayout(), QHBoxLayout()
+        f.addLayout(self._scope_row)
+        f.addWidget(self.scope_l)
+        f.addLayout(self._auto_row)
         title_row = QHBoxLayout()
-        title_row.addWidget(QLabel("Light & colour", objectName="sectionTitle"))
-        title_row.addStretch(1)
-        title_row.addWidget(reset)
+        self.light_title = QLabel("Light", objectName="sectionTitle")
+        self.colour_title = QLabel("Colour", objectName="sectionTitle")
+        self.colour_title.setContentsMargins(0, 8, 0, 0)
+        title_row.addWidget(self.light_title)
+        self._auto_row.addWidget(reset)
         f.addLayout(title_row)
+        looks = QWidget()
+        lk = QVBoxLayout(looks)
+        lk.setContentsMargins(0, 0, 0, 4)
+        lk.setSpacing(6)
         self.g_look = QComboBox()
         for k, v in vgrade.LOOKS.items():
             self.g_look.addItem(v, k)
@@ -5079,11 +5991,10 @@ class EditorTab(QWidget):
         self.g_look.setToolTip("Look")
         look_row = QHBoxLayout()
         look_row.addWidget(self.g_look, 1)
-        self._look_row = look_row                            # (Phase 90: the look's strength beside it)
         look_row.addWidget(self._my_button("Mine", "My looks",
                                            self._presets_menu("colour", self.apply_colour_preset,
                                                               lambda: self.save_colour_preset())))
-        f.addLayout(look_row)
+        lk.addLayout(look_row)
         lut = QHBoxLayout()
         self.g_lut = QLabel("No LUT", objectName="hint")
         self.g_lut.setWordWrap(True)
@@ -5097,35 +6008,38 @@ class EditorTab(QWidget):
         lut.addWidget(self.g_lut, 1)
         lut.addWidget(load)
         lut.addWidget(clear)
-        f.addLayout(lut)
-        spins = QGridLayout()                               # (two to a row, the name above – short in both places)
-        spins.setHorizontalSpacing(6)
-        spins.setVerticalSpacing(6)
+        spins = QGridLayout()
+        spins.setVerticalSpacing(2)
         f.addLayout(spins)
         f.addStretch(1)
         self.g_spins = {}
+        self.g_rows = {}
         for key, label, lo, hi, step, suf, scale in (
-                ("lut_mix", "Strength", 0, 100, 5, " %", 100.0),
-                ("exposure", "Exposure", -4, 4, 0.1, " stops", 1.0),
+                ("lut_mix", "Strength", 0, 100, 5, "%", 100.0),
+                ("exposure", "Exposure", -4, 4, 0.1, "", 1.0),
                 ("contrast", "Contrast", -100, 100, 5, "", 100.0),
                 ("highlights", "Highlights", -100, 100, 5, "", 100.0),          # (Phase 90)
                 ("shadows", "Shadows", -100, 100, 5, "", 100.0),
                 ("temperature", "Temperature", -100, 100, 5, "", 100.0),
                 ("tint", "Tint", -100, 100, 5, "", 100.0),
-                ("saturation", "Saturation", 0, 300, 5, " %", 100.0),
+                ("saturation", "Saturation", 0, 300, 5, "%", 100.0),
                 ("vibrance", "Vibrance", -100, 100, 5, "", 100.0)):
-            sp = QDoubleSpinBox(minimum=lo, maximum=hi, singleStep=step, decimals=2 if scale == 1 else 0, suffix=suf,
-                                prefix=f"{label}  ")                  # (Phase 89: the name inside – one row less)
+            sp = QDoubleSpinBox(minimum=lo, maximum=hi, singleStep=step, decimals=2 if scale == 1 else 0, suffix=suf)
             sp.setToolTip(label)
             sp.setKeyboardTracking(False)
             sp.setAccelerated(True)
             sp.valueChanged.connect(lambda v, k=key, sc=scale: self._grade_edit(k, v / sc))
-            if key == "lut_mix":                          # (beside the look in Colour; in the grid by the picture)
-                self.g_spins[key] = sp
-                continue
             self.g_spins[key] = sp
+            row = SlideRow(label, sp, vgrade.DEFAULTS[key] * scale)
+            row.slider.sliderReleased.connect(self._grade_commit)
+            if key == "lut_mix":                          # (the strength of the look or the LUT: with them)
+                self.look_mix = row
+                lk.addWidget(row)
+                lk.addLayout(lut)
+            else:
+                self.g_rows[key] = row
         self._spins_grid = spins
-        self._lay_spins(False)
+        self._lay_spins(0)
         wheels = QHBoxLayout()
         self.g_wheels = {}
         self.g_masters = {}
@@ -5134,7 +6048,7 @@ class EditorTab(QWidget):
             wh = ColourWheel(label, scale)
             wh.changed.connect(lambda rgb, k=key: self._wheel(k, rgb, False))
             wh.done.connect(lambda rgb, k=key: self._wheel(k, rgb, True))
-            master = QSlider(Qt.Horizontal)
+            master = MidSlider()
             master.setRange(-100, 100)
             master.setToolTip(f"{label}: darker ← → brighter")
             master.valueChanged.connect(lambda v, k=key: self._master(k, v, False))
@@ -5146,7 +6060,6 @@ class EditorTab(QWidget):
         part2 = QWidget()
         p2 = QVBoxLayout(part2)
         p2.setContentsMargins(0, 0, 0, 0)
-        p2.addWidget(QLabel("Wheels", objectName="sectionTitle"))
         p2.addLayout(wheels)
         p2.addStretch(1)
         chans = QHBoxLayout()
@@ -5170,16 +6083,22 @@ class EditorTab(QWidget):
         part3 = QWidget()
         p3 = QVBoxLayout(part3)
         p3.setContentsMargins(0, 0, 0, 0)
-        p3.addWidget(QLabel("Curves", objectName="sectionTitle"))
         p3.addLayout(chans)
         self.g_curve = CurveEditor()
         self.g_curve.changed.connect(lambda pts: self._curve(pts, False))
         self.g_curve.done.connect(lambda pts: self._curve(pts, True))
         p3.addWidget(self.g_curve)
         p3.addStretch(1)
-        for part in (part1, part2, part3):
-            self.colour_lay.addWidget(part, 1)
-        self.colour_parts = (part1, part2, part3)
+        from .editor_parts import Section
+        lk.addStretch(1)
+        from .editor_spaces import OneColour
+        self.one_colour = OneColour(self)
+        self.colour_parts = (part1, Section("one", "One colour", "eyedropper", self.one_colour, True), Section("looks", "Looks and LUT", "palette-swatch-outline", looks, True),
+                             Section("wheels", "Wheels", "palette-outline", part2, True),
+                             Section("curves", "Curves", "chart-bell-curve-cumulative", part3, True))
+        for part in self.colour_parts:
+            self.colour_lay.addWidget(part)
+        self.colour_lay.addStretch(1)
         self._grade_timer = QTimer(self, singleShot=True, interval=400)
         self._grade_timer.timeout.connect(self._grade_commit)
         self._grade_pending: dict = {}
@@ -5189,7 +6108,7 @@ class EditorTab(QWidget):
 
     def _grade_ids(self):
         p = self.project
-        return [c.id for c in p.pictures(self._speed_ids()) if not p.media_of(c).generated]
+        return [c.id for c in p.pictures(self._speed_ids()) if p.gradable(c)]
 
     def _grade_edit(self, key, value, now=False):
         if self._grade_filling:
@@ -5199,7 +6118,10 @@ class EditorTab(QWidget):
             return
         self._grade_pending[key] = value
         vals = dict(self._grade_pending)
-        self.monitor.preview_with(lambda q: q.set_grade(ids, vals))
+        if not now:                                          # (while it moves: a quick table, the fine one when it stops)
+            vals["draft"] = True
+        scope = self.colour_scope
+        self.monitor.preview_with(lambda q: q.set_grade(ids, vals, scope))
         if now:
             self._grade_commit()
         else:
@@ -5213,12 +6135,76 @@ class EditorTab(QWidget):
 
     def _grade_apply(self, vals, done):
         ids = self._grade_ids()
-        if ids and not self.apply(lambda p: p.set_grade(ids, vals), done):
+        scope = self.colour_scope
+        if ids and not self.apply(lambda p: p.set_grade(ids, vals, scope), done):
             self.monitor.clear_override()
+
+    colour_scope = "clip"                                    # what the colour controls change: clip | group | film
+
+    def set_colour_scope(self, scope: str) -> None:
+        """The clip, the clips of its group or the whole film (30 Dec 2026)."""
+        self._grade_commit()
+        self.colour_scope = scope
+        self.scope_b[scope].setChecked(True)
+        self.walk.refresh()
+        self.colour_clips.strip._ids = []
+        self.colour_clips.refresh()
+        self._grade_refresh()
+
+    def auto_colour(self, wait: bool = False) -> None:
+        """Put right, each clip on its own: the picked one, those of its group, or every clip of the film. The sliders show
+        what was done; one Undo takes it back."""
+        ids = self._grade_ids()
+        p = self.project
+        if self.colour_scope == "group" and ids:
+            ids = p.colour_group(ids[0])
+        elif self.colour_scope == "film":
+            ids = [c.id for c in p.clips if p.track(c.track).kind == "video"]
+        todo = [(c.id, m.path, c.inp, c.dur * (c.speed or 1.0) if m.kind != "image" else 0.1, m.rotate)
+                for c in (p.clip(i) for i in ids) for m in (p.media_of(c),) if not m.generated]
+        if not todo or not self.auto_b.isEnabled():
+            self.say("Pick a video or picture clip first", error=True)
+            return
+        self.auto_b.setEnabled(False)
+        self.say("Looking at the colours…")
+
+        def work():
+            import numpy as np
+
+            from .. import vquick
+            out = {}
+            for cid, path, inp, dur, rotate in todo:
+                try:
+                    frames = vquick.sample_frames(path, inp, dur, 8, 200, rotate)
+                    out[cid] = vgrade.auto_grade(np.concatenate([f.reshape(-1, 3) for f in frames]) / 255.0)
+                except Exception as e:  # noqa: BLE001  (a clip that can't be read is left as it is)
+                    log.info("auto colour: %s", e)
+            return out
+
+        def done(res):
+            self.auto_b.setEnabled(True)
+            keys = ("exposure", "contrast", "highlights", "shadows", "temperature", "tint", "vibrance")
+            if not res:
+                self.say("These clips can't be read", error=True)
+                return
+
+            def f(q):
+                for cid, g in res.items():
+                    if any(c.id == cid for c in q.clips):
+                        q.set_grade([cid], {k: g.get(k) for k in keys})
+            changed = sum(bool(g) for g in res.values())
+            self.apply(f, "This clip is right as it is" if not changed and len(res) == 1 else
+                       "Auto colour – the sliders show what was done" if len(res) == 1 else
+                       f"Auto colour: {changed} of {len(res)} clips put right, each on its own")
+        if wait:
+            done(work())
+            return
+        from .bridge import run_in_thread
+        run_in_thread(work, done, lambda _m: (self.auto_b.setEnabled(True), self.say("That didn't work", error=True)))
 
     def _current_grade(self) -> dict:
         ids = self._grade_ids()
-        g = vgrade.look(self.project.clip(ids[0]).grade if ids else {})
+        g = vgrade.look(self.project.scope_grade(ids[0], self.colour_scope) if ids else {})
         g.update(self._grade_pending)
         return g
 
@@ -5258,9 +6244,17 @@ class EditorTab(QWidget):
         self.colour_box.setVisible(bool(ids))
         if not ids or self._grade_pending:
             return
-        g = vgrade.look(self.project.clip(ids[0]).grade)
+        p = self.project
+        g = vgrade.look(p.scope_grade(ids[0], self.colour_scope))
+        for k, b in self.scope_b.items():                        # (a dot: there is colour at this place)
+            b.setText(SCOPES[k] + ("  •" if p.scope_grade(ids[0], k) else ""))
+        n = len(p.colour_group(ids[0]))
+        self.scope_l.setText({"group": f"{n} clip{'s' * (n != 1)} – click one below to add it or take it out",
+                              "film": "On top of every clip's own colour"}.get(self.colour_scope, ""))
+        self.scope_l.setVisible(self.colour_scope != "clip")
         self._grade_filling = True
         try:
+            self.one_colour.show_ones(g["ones"])
             self.g_look.setCurrentIndex(max(0, self.g_look.findData(g["look"])))
             self.g_lut.setText(os.path.basename(g["lut"]) if g["lut"] else "No LUT")
             self.g_lut.setToolTip(g["lut"])
@@ -5270,6 +6264,7 @@ class EditorTab(QWidget):
                 sp.blockSignals(True)
                 sp.setValue(float(g[k]) * scale[k])
                 sp.blockSignals(False)
+                (self.look_mix if k == "lut_mix" else self.g_rows[k]).show_value()
             for k in ("lift", "gamma", "gain"):
                 self.g_wheels[k].set_push(g[k][1:])
                 self.g_masters[k].blockSignals(True)
@@ -5354,6 +6349,7 @@ class EditorTab(QWidget):
         trial = self.project.copy()
         try:
             fn(trial)
+            vcaptions.follow(trial, self.project)          # 30 Dec 2026: the captions go where the video went
         except ve.EditError as e:
             self.say(str(e), error=True)
             return False
@@ -5407,7 +6403,9 @@ class EditorTab(QWidget):
         self.redo_b.setEnabled(bool(self.redo_stack))
         has = bool(p.clips)
         self.export_b.setEnabled(has)
-        i = self.p_size.findData((p.width, p.height))
+        # (Phase 137: findData never finds a pair – every change added one more "1920 × 1080" to the list, and everything
+        # got slower the longer one worked)
+        i = next((k for k in range(self.p_size.count()) if self.p_size.itemData(k) == (p.width, p.height)), -1)
         if i < 0:                                                  # a size from a video: listed as it is
             self.p_size.insertItem(self.p_size.count() - 1, f"{p.width} × {p.height}", (p.width, p.height))
             i = self.p_size.count() - 2
@@ -5430,7 +6428,7 @@ class EditorTab(QWidget):
             self._playback_refresh()
         if rebuild:
             self._preview_timer.start()
-            self._autosave_timer.start()
+            self._autosave_soon()
             if self._render_job and self._render_job.get("auto"):
                 self.stop_render()                             # (the timeline changed: start again from it)
             if self.s.editor_auto_render:
@@ -5442,23 +6440,87 @@ class EditorTab(QWidget):
 
     # ------------------------------------------------------------------ media
     def import_dialog(self):
+        vhelper.warm()
         files, _ = QFileDialog.getOpenFileNames(self, "Add video, sound or pictures", "", MEDIA_FILTER)
         if files:
             self.import_files(files)
 
-    def import_files(self, files: list[str], place: tuple | None = None):
+    def take_files(self, files: list[str], place: tuple | None = None, on_picture: tuple | None = None):
+        """Files dropped on the Editor (30 Dec 2026), each made part of the video: media and pictures come in (`place` = track and
+        time, `on_picture` = where on the picture), subtitles become captions, a .cube the colour, a project or another
+        editor's timeline opens; the rest is only named."""
+        mine, rest = drops.split(files, "editor")
+        what: dict = {}
+        for f in mine:
+            what.setdefault("project" if drops.ext_of(f) == drops.PROJECT else vtake.kind(f), []).append(f)
+        media = what.get("", []) + what.get("picture", [])
+
+        def then():
+            for f in what.get("subtitles", []):
+                self.take_subtitles(f)
+            if what.get("look"):
+                self.take_look(what["look"][0], place)
+        if media:
+            self.import_files(media, place, on_picture=on_picture, then=then)
+        elif what.get("project"):
+            self.open_project(what["project"][0])
+        elif what.get("timeline"):
+            self.import_timeline(what["timeline"][0])
+        else:
+            then()
+        if rest:
+            self.not_here.emit(rest)
+
+    def take_subtitles(self, path: str) -> None:
+        """A subtitle file dropped on the Editor: captions, each where its moment of the video is; one Undo."""
+        from ..spoken import cues_of
+        name = os.path.basename(path)
+        try:
+            cues = cues_of(path)
+        except Exception as e:  # noqa: BLE001
+            self.say(f"{name} can't be read: {e}", error=True)
+            return
+        cues = vtake.cues_on_video(self.project, cues, path) if cues else []
+        if not cues:
+            self.say(f"{name}: no subtitle lines for this video were found in it", error=True)
+            return
+        self.apply(lambda p: p.add_subtitles(cues), f"{len(cues)} caption{'s' if len(cues) > 1 else ''} from {name} on the video")
+
+    def take_look(self, path: str, place: tuple | None = None) -> None:
+        """A .cube file: the colour of the clip it was dropped on, else of the selected clips, else of every clip."""
+        why = vgrade.lut_ok(path)
+        if why:
+            self.say(f"{os.path.basename(path)} can't be used: {why}", error=True)
+            return
+        p = self.project
+        under = [c.id for c in p.clips if place and c.track == place[0] and c.start <= place[1] < c.end]
+        ids = next((g for g in ([c.id for c in p.pictures(x) if p.gradable(c)] for x in
+                                (under, self.timeline.selected, [c.id for c in p.clips])) if g), [])
+        if not ids:
+            self.say("Add a video first – then drop the colour look on it", error=True)
+            return
+        self.apply(lambda q: q.set_grade(ids, {"lut": path}), f"Colour look {os.path.basename(path)} on {len(ids)} clip(s)")
+
+    def import_files(self, files: list[str], place: tuple | None = None, on_picture: tuple | None = None, then=None):
         """Read the files (in the background) and add them to the bin; `place` = (track, time): also put them on
         the timeline there, one after another."""
         files = [f for f in files if os.path.isfile(f)]
         if not files:
             return
         self.say(f"Reading {len(files)} file(s)…")
+        logos: set = set()
 
         def read():
             out, bad = [], []
             for f in files:
                 try:
-                    out.append(ve.probe(f))
+                    made = vtake.pictures(f) if vtake.kind(f) == "picture" else [f]      # (30 Dec 2026: SVG, PDF, HEIC …)
+                    got = [ve.probe(x) for x in made]
+                    if made != [f]:                                   # (the file's own name in the list, not the made picture's)
+                        for i, m in enumerate(got):
+                            m.name = os.path.basename(f) + (f" – page {i + 1}" if len(got) > 1 else "")
+                    logos.update(m.path for m in got if on_picture is not None and m.kind == "image" and vtake.see_through(m.path))
+                    out += got
                 except Exception as e:  # noqa: BLE001
                     bad.append(f"{os.path.basename(f)}: {e}")
             return out, bad
@@ -5483,8 +6545,18 @@ class EditorTab(QWidget):
                 if place:
                     tid, t = place
                     for mid in ids:
-                        new = p.place(mid, tid, t)
+                        m, on = p.media[mid], tid
+                        long = m.duration if m.kind != "image" else ve.IMAGE_SECONDS
+                        if m.kind != "audio" and p.track(tid).kind == "video" and not p._free(tid, p.q(t), p.q(t) + p.q(long)):
+                            on = vtake.free_track(p, p.q(t), p.q(t) + p.q(long), tid)     # (30 Dec: a clip is there: over it)
+                            tid = on if len(ids) > 1 and m.kind == "image" else tid       # (the pages after it on the same track)
+                        new = p.place(mid, on, t)
                         t = max(p.clip(i).end for i in new)
+                elif on_picture is not None:
+                    for mid in ids:
+                        if p.media[mid].kind == "image" and any(c.media != mid for c in p.clips):
+                            over.extend(vtake.put_on_picture(p, mid, self.playhead, on_picture, p.media[mid].path in logos))
+            over: list = []
             if found:
                 if self.apply(add, f"Added {len(found)} file(s)" + (f" – {len(bad)} couldn't be read" if bad else
                                                                       "")) and self.project.proxy_auto:
@@ -5493,6 +6565,10 @@ class EditorTab(QWidget):
                                                                            vcache.AUTO_PROXY_ABOVE))]
                     if big:
                         self.make_proxies(big)
+            if over:                                                # (its handles show at once: move and resize it there)
+                self.timeline.set_selection({i for i in over if any(c.id == i for c in self.project.clips)})
+            if then is not None:
+                then()
             if bad:
                 QMessageBox.warning(self, "Add media", "These couldn't be read:\n\n" + "\n".join(bad[:10]))
         run_in_thread(read, done, lambda m: self.say(m, error=True))
@@ -5516,6 +6592,18 @@ class EditorTab(QWidget):
             self.timeline.ensure_visible(t)
         return p
 
+    def _bin_words(self, m) -> str:
+        """A file in the bin: its name (a long one shortened in the middle to two lines – whole in the tooltip) and its facts."""
+        used = sum(1 for c in self.project.clips if c.media == m.id)
+        info = (f"{ve.timecode(m.duration, self.project.fps)[:-3] if m.kind != 'image' else 'picture'}"
+                f"{f' · {m.width}×{m.height}' if m.width else ''}{' · sound' if m.has_audio else ''}"
+                f"{f' · on the timeline ×{used}' if used else ''}")
+        room, fm = max(70, self.bin.viewport().width() - self.bin.iconSize().width() - 26), self.bin.fontMetrics()
+        name = m.label
+        if fm.horizontalAdvance(name) > room:                 # two lines, broken anywhere
+            name = "\u200b".join(fm.elidedText(name, Qt.ElideMiddle, int(room * 1.8)))
+        return f"{name}\n{info}{self._proxy_note(m)}"
+
     def _fill_bin(self):
         self._fill_music()
         none = not any(not m.generated for m in self.project.media.values())
@@ -5527,18 +6615,13 @@ class EditorTab(QWidget):
             for i in range(self.bin.count()):
                 it = self.bin.item(i)
                 m = self.project.media.get(it.data(Qt.UserRole))
-                if m is not None:                                  # (Phase 58: the proxy's state)
-                    base = it.text().split("  ·  proxy")[0]
-                    it.setText(base + self._proxy_note(m))
+                if m is not None and it.text() != self._bin_words(m):      # (Phase 58: the proxy's state; 142: also how
+                    it.setText(self._bin_words(m))                 #  often it is used – "×2" stayed on an empty timeline)
                 self._bin_icon(it)
             return
         self.bin.clear()
         for m in want:
-            used = sum(1 for c in self.project.clips if c.media == m.id)
-            info = (f"{ve.timecode(m.duration, self.project.fps)[:-3] if m.kind != 'image' else 'picture'}"
-                    f"{f' · {m.width}×{m.height}' if m.width else ''}{' · sound' if m.has_audio else ''}"
-                    f"{f' · on the timeline ×{used}' if used else ''}")
-            it = QListWidgetItem(f"{m.label}\n{info}{self._proxy_note(m)}")
+            it = QListWidgetItem(self._bin_words(m))
             it.setData(Qt.UserRole, m.id)
             it.setToolTip(m.path + ("" if os.path.exists(m.path) else "\n(missing – moved or deleted)"))
             self.bin.addItem(it)
@@ -5595,9 +6678,13 @@ class EditorTab(QWidget):
         self.apply(rm, f"Removed {len(ids)} file(s) from the project")
 
     # thumbnails and waveforms, made in the background and kept
+    KEEP_THUMBS = 400
+
     def thumb(self, path: str, at: float) -> QPixmap | None:
         key = (path, round(at, 1))
-        pm = self._thumbs.get(key)
+        pm = self._thumbs.pop(key, None)
+        if pm is not None:
+            self._thumbs[key] = pm                                # (used just now: the last to go)
         if pm is not None or key in self._pending or not os.path.exists(path):
             return pm
         self._pending.add(key)
@@ -5614,12 +6701,25 @@ class EditorTab(QWidget):
                 if data:
                     q.loadFromData(data, "PNG")
                 self._thumbs[key] = q
+                self._thumbs_made += 1
+                # Phase 132: every cut and trim asks for a new moment, and all of them were kept (~25 KB each) – the slow
+                # growth of ~15 MB an hour. More than one timeline can show are kept, never fewer than it needs.
+                for old in list(self._thumbs)[:-max(self.KEEP_THUMBS, 3 * len(self.project.clips))]:
+                    del self._thumbs[old]
                 self.timeline.viewport().update()
-                for i in range(self.bin.count()):
-                    self._bin_icon(self.bin.item(i))
+                for i in range(self.bin.count()):                 # (Phase 137: only this file's – was every one)
+                    m = self.project.media.get(self.bin.item(i).data(Qt.UserRole))
+                    if m is not None and m.path == path:
+                        self._bin_icon(self.bin.item(i))
             ui(done)
-        self._pool.submit(work)
+        QTimer.singleShot(150, self, lambda: self._in_background(work))   # (Phase 137: the window first)
         return None
+
+    def _in_background(self, fn) -> None:
+        try:
+            self._pool.submit(fn)
+        except RuntimeError:                                      # (closing)
+            pass
 
     def peaks(self, path: str):
         pk = self._peaks.get(path)
@@ -5648,9 +6748,67 @@ class EditorTab(QWidget):
         if not from_timeline:
             self.timeline.ensure_visible(self.playhead)
         self.monitor.seek(self.playhead)
-        self.timeline.viewport().update()
+        self.timeline.move_playhead()
         self._update_tc()
         self._motion_refresh()
+
+    # ---- J / K / L and markers (Phase 137)
+    def shuttle(self, way: int):
+        """L forward, J backwards – pressed again: 2, 4, 8 times as fast; K stops."""
+        if not self.project.clips:
+            return
+        now = self.monitor.rate if self.monitor.playing() else 0.0
+        if not way:
+            self.monitor.play_at(0)
+            self.say("")
+        else:
+            rate = float(way) if now * way <= 0 else way * min(8.0, abs(now) * 2)
+            self.monitor.play_at(rate)
+            self.say("" if rate == 1 else f"{abs(rate):g} × {'back' if rate < 0 else 'forward'}")
+        self._follow_playback()
+
+    def add_marker(self):
+        t = self.project.q(self.monitor.pos() if self.monitor.playing() else self.playhead)
+        here = next((k for k in self.project.markers if abs(k["t"] - t) < self.project.frame() / 2), None)
+        if here is not None:
+            self.edit_marker(here["id"])
+            return
+        self.apply(lambda p: p.add_marker(t), "Marker added")
+
+    def jump_marker(self, way: int):
+        ts = [k["t"] for k in self.project.markers]
+        ts = [t for t in ts if t < self.playhead - 1e-6][-1:] if way < 0 else \
+            [t for t in ts if t > self.playhead + 1e-6][:1]
+        if ts:
+            self.set_playhead(ts[0])
+
+    def edit_marker(self, mid: str):
+        name, ok = QInputDialog.getText(self, "Marker", "Name:", text=self.project.marker(mid)["name"])
+        if ok:
+            self.apply(lambda p: p.set_marker(mid, name=name.strip()), "Marker named")
+
+    def marker_menu(self, k: dict | None, t: float, gpos):
+        self._marker_menu(k, t).exec(gpos)
+
+    def _marker_menu(self, k: dict | None, t: float) -> QMenu:
+        m = QMenu(self)
+        if k is None:
+            m.addAction(theme.icon("bookmark-plus-outline"), "Marker here", lambda: self.apply(
+                lambda p: p.add_marker(t), "Marker added"))
+            return m
+        mid = k["id"]
+        m.addAction(theme.icon("rename-box"), "Name…", lambda: self.edit_marker(mid))
+        cm = m.addMenu(theme.icon("palette-outline"), "Colour")
+        for c, code in ve.MARKER_COLOURS.items():
+            pm = QPixmap(14, 14)
+            pm.fill(QColor(code))
+            a = cm.addAction(QIcon(pm), c.capitalize(), lambda c=c: self.apply(
+                lambda p: p.set_marker(mid, color=c), "Marker coloured"))
+            a.setCheckable(True)
+            a.setChecked(c == k["color"])
+        m.addAction(theme.icon("delete-outline"), "Delete", lambda: self.apply(
+            lambda p: p.remove_marker(mid), "Marker deleted"))
+        return m
 
     def step(self, frames: int):
         self.monitor.play(False)
@@ -5671,7 +6829,7 @@ class EditorTab(QWidget):
         if not self.project.clips:
             return
         self.monitor.play(not self.monitor.playing())
-        self.play_b.setIcon(theme.icon("pause" if self.monitor.playing() else "play", "#ffffff"))
+        self.play_b.setIcon(theme.icon("pause" if self.monitor.playing() else "play", "ON_ACCENT"))
         self.play_b.setProperty("playing", self.monitor.playing())          # (Phase 109: the poll knows it)
 
     def _meters(self):
@@ -5700,13 +6858,13 @@ class EditorTab(QWidget):
             if abs(t - self.playhead) > 1e-3:
                 self.playhead = t
                 self.timeline.ensure_visible(t)
-                self.timeline.viewport().update()
+                self.timeline.move_playhead()
                 self._update_tc()
                 if self.props.currentIndex() == 1:
                     self._motion_refresh()
         playing = self.monitor.playing()
         if playing != bool(self.play_b.property("playing")):    # (Phase 109: a new icon only when it changes –
-            self.play_b.setIcon(theme.icon("pause" if playing else "play", "#ffffff"))   # was 25 a second)
+            self.play_b.setIcon(theme.icon("pause" if playing else "play", "ON_ACCENT"))   # was 25 a second)
             self.play_b.setProperty("playing", playing)
 
     def _transport_compact(self, on: bool):
@@ -5718,13 +6876,17 @@ class EditorTab(QWidget):
 
     def _update_tc(self):
         p = self.project
+        if getattr(self, "walk", None) is not None:
+            self.walk.refresh()
+        if self._full is not None:
+            self._full.refresh()
         if getattr(self, "trans_bar", None) is not None and self.trans_bar.compact:   # (narrow: the time alone)
             self.tc.setText(ve.timecode(self.playhead, p.fps))
             self.tc.setToolTip(f"of {ve.timecode(p.duration(), p.fps)}")
             return
         self.tc.setText(f"{ve.timecode(self.playhead, p.fps)} / {ve.timecode(p.duration(), p.fps)}")
 
-    def _rebuild_preview(self):
+    def _rebuild_preview(self, again: int = 2):
         self._preview_token += 1
         token = self._preview_token
         snap = self.project.copy()
@@ -5739,10 +6901,20 @@ class EditorTab(QWidget):
                 return
             if not self.monitor.remix(prev):                      # (Phase 57: only the mix changed – no reload)
                 was = self.monitor.playing()
-                self.monitor.show_preview(prev, self.playhead, not was, (snap.width, snap.height, snap.fps))
+                self.monitor.show_preview(prev, self.monitor.pos() if was else self.playhead, not was,
+                                          (snap.width, snap.height, snap.fps))
             if prev is not None and prev.pending:
                 self._make_fx(prev.pending)
-        run_in_thread(build, done, lambda m: self.say(f"Preview: {m}", error=True))
+
+        def failed(m):                                            # (Phase 137: without cut lists the sound never came)
+            log.warning("preview: %s", m)
+            if token == self._preview_token:
+                if again and not self.monitor._shut:
+                    QTimer.singleShot(700, lambda: token == self._preview_token and not self.monitor._shut and
+                                      self._rebuild_preview(again - 1))
+                else:
+                    self.say(f"Preview: {m}", error=True)
+        run_in_thread(build, done, failed)
 
     def _make_fx(self, pending: list):
         """Clips with effects: their sound is made once in the background, then the preview plays them."""
@@ -5768,6 +6940,16 @@ class EditorTab(QWidget):
             ui(finished)
         self._pool.submit(work)
 
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if (getattr(self, "workspace", "") == "colour" and self.colour_place() == "below"
+                and self.colour_dock.low != (self.height() < LOW_SCREEN)):
+            self._arrange("colour")                                # (a low screen shows one part at a time)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.monitor, self.monitor.warm)     # (Phase 137: its helper process, before it is needed)
+
     def set_zone(self, which):
         p = self.project
         if which is None:
@@ -5792,7 +6974,7 @@ class EditorTab(QWidget):
     # ------------------------------------------------------------------ clip commands
     def set_tool(self, tool: str):
         self.timeline.tool = tool
-        (self.razor_tool_b if tool == "razor" else self.sel_tool_b).setChecked(True)
+        {"razor": self.razor_tool_b, "trim": self.trim_tool_b}.get(tool, self.sel_tool_b).setChecked(True)
         self.timeline.viewport().update()
         self.say("Razor: click a clip to cut it there (S = back to Select)" if tool == "razor" else "")
 
@@ -5844,6 +7026,33 @@ class EditorTab(QWidget):
                         "inp": x["inp"]}
         return None
 
+    def _copied(self) -> list[ve.Clip]:
+        return [ve.Clip(**{k: copy.deepcopy(v) for k, v in x.items() if k in ve.Clip.__dataclass_fields__})
+                for x in self.clipboard]
+
+    def attributes_to_paste(self) -> list[str]:
+        """What the copied clips have to give (Phase 137)."""
+        have = set()
+        for c in self._copied():
+            for audio in (False, True):
+                have.update(self.project.attributes_of(c, audio))
+        return [k for k in ve.Project.ATTRIBUTES if k in have]
+
+    def paste_attributes(self, what: list[str] | None = None) -> bool:
+        """Chosen settings of the copied clip on the selected ones."""
+        ids = list(self.timeline.selected)
+        have = self.attributes_to_paste()
+        if not ids or not have:
+            self.say("Copy a clip with settings, then select others" if not have else "Select clips first", error=True)
+            return False
+        if what is None:
+            dlg = PasteDialog(have, self)
+            if dlg.exec() != QDialog.Accepted:
+                return False
+            what = dlg.chosen()
+        src = self._copied()
+        return bool(what) and self.apply(lambda p: p.paste_attributes(ids, src, what), "Attributes pasted")
+
     def paste_clips(self):
         if not self.clipboard:
             return
@@ -5876,6 +7085,8 @@ class EditorTab(QWidget):
             m.addAction(theme.icon("scissors-cutting"), "Cut here", lambda: self.apply(
                 lambda p: p.split(p.q(t), [clip.id]), "Cut the clip"))
             m.addAction(theme.icon("content-copy"), "Copy\tCtrl+C", self.copy_clips)
+            pa = m.addAction(theme.icon("content-paste"), "Paste attributes…\tCtrl+Shift+V", self.paste_attributes)
+            pa.setEnabled(bool(self.attributes_to_paste()))              # (Phase 137)
             graded = next((x.get("grade") for x in self.clipboard if x.get("grade")), None)
             if graded and self.project.track(clip.track).kind == "video":
                 gids = self._grade_ids() if clip.id in self.timeline.selected else [clip.id]
@@ -6010,7 +7221,9 @@ class EditorTab(QWidget):
         m = self.project.media_of(c)
         fps = self.project.fps
         more = f" (+{len(ids) - 1} more selected)" if len(ids) > 1 else ""
-        self.c_name.setText(f"<b>{m.label}</b>{more}")
+        short = self.c_name.fontMetrics().elidedText(m.label, Qt.ElideMiddle, 210)     # (Phase 142: a long name pushed the
+        self.c_name.setText(f"<b>{short}</b>{more}")                                   #  panel out of the window; whole: tooltip)
+        self.c_name.setToolTip(m.label if short != m.label else "")
         self.c_file.setText("Made in the editor – no file" if m.generated else
                             m.path.replace("\\", "\\\u200b").replace("/", "/\u200b"))   # (long paths wrap)
         self.c_times.setText(f"On the timeline {ve.timecode(c.start, fps)} – {ve.timecode(c.end, fps)}<br>" +
@@ -6075,6 +7288,7 @@ class EditorTab(QWidget):
             path, _ = QFileDialog.getOpenFileName(self, "Open a video project", "", PROJECT_FILTER)
         if not path:
             return
+        vhelper.forgive()                                        # (Phase 137: files that couldn't be read are tried again)
         try:
             p = ve.load(path)
         except Exception as e:  # noqa: BLE001
@@ -6112,32 +7326,68 @@ class EditorTab(QWidget):
         self.say(f"Saved {os.path.basename(path)}")
         return True
 
-    def _autosave(self):
-        """Every change is kept in the app's folder too, so a crash loses nothing (offered back next time)."""
-        if not self.dirty:
-            return
-        try:
-            d = self.project.to_dict()
-            d["autosave_of"] = self.project.path
-            path = os.path.join(cache_dir(), "autosave.udpvideo")
-            with open(path + ".part", "w", encoding="utf-8") as f:
-                json.dump(d, f)
-            os.replace(path + ".part", path)
-        except OSError:
-            pass
+    def _autosave(self, wait: bool = True):
+        """Every change is kept in the app's folder too, so a crash loses nothing (offered back next time). Phase 137:
+        udp/vkeep.py – also the last ten versions."""
+        self._unkept = 0.0
+        if self.dirty:
+            self.keeper.put(self.project if wait else self.project.copy(), self.project.path, wait)
+
+    def _autosave_soon(self):
+        """1.5 s after the last change – and at least every 5 s while changes keep coming (Phase 137: a timer that only
+        starts afresh never came to it while someone worked quickly)."""
+        now = time.monotonic()
+        self._unkept = self._unkept or now
+        left = 5.0 - (now - self._unkept)
+        self._autosave_timer.start(max(0, int(min(1.5, left) * 1000)))
 
     def _clear_autosave(self):
+        self._unkept = 0.0
+        self.keeper.clear()
+
+    def _fill_versions(self, m: QMenu):
+        m.clear()
+        vs = self.keeper.versions()
+        for path, when, name in vs:
+            m.addAction(f"{time.strftime('%d %b, %H:%M', time.localtime(when))}  –  {name}".replace("&", "&&"),
+                        lambda p=path: self.open_version(p))
+        if not vs:
+            m.addAction("None yet").setEnabled(False)
+
+    def open_version(self, path: str) -> bool:
+        """An earlier version as it was – as a change like any other: Undo brings back what was there."""
         try:
-            os.remove(os.path.join(cache_dir(), "autosave.udpvideo"))
-        except OSError:
-            pass
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            p = ve.Project.from_dict(d)
+        except Exception as e:  # noqa: BLE001
+            self.say(f"This version can't be opened: {e}", error=True)
+            return False
+        of = d.get("autosave_of") or ""
+        if of != (self.project.path or "") and self.project.clips:       # (another project's: opened instead of this one)
+            if not self.keep_changes():
+                return False
+            p.path = of
+            self._set_project(p)
+            self.dirty = True
+            self.refresh()
+        else:
+            self.undo_stack.append(self.project.to_dict())
+            self.redo_stack.clear()
+            p.path = self.project.path or of
+            self.project = p
+            self.timeline.selected.clear()
+            self.dirty = True
+            self.refresh()
+        self.say("Earlier version opened")
+        return True
 
     def offer_restore(self):
         """Once, when the editor is first shown: an unsaved project from last time is offered back."""
         if self._restore_checked:
             return
         self._restore_checked = True
-        path = os.path.join(cache_dir(), "autosave.udpvideo")
+        path = self.keeper.path
         if not os.path.exists(path):
             return
         try:
@@ -6196,36 +7446,57 @@ class EditorTab(QWidget):
         stop = self._export_stop
         self._export_out = out
         self.ex_bar.show()
-        self.ex_label.setText(f"{'Measuring the loudness, then e' if o.get('loudness') is not None else 'E'}"
-                              f"xporting {os.path.basename(out)}…")
-        self.ex_prog.setValue(0)
+        from .worktime import WorkTime
+        two = o.get("loudness") is not None
+        words = {1: "Step 1 of 2: measuring the loudness…", 2: f"{'Step 2 of 2: e' if two else 'E'}xporting {os.path.basename(out)}…"}
+        self.ex_work = work = WorkTime(self, self.ex_label.setText, self.ex_prog)
+        work.begin(words[1 if two else 2])
         self.ex_prog.show()
+        self.ex_stop.setEnabled(True)
         self.ex_stop.show()
         self.ex_open.hide()
         self.ex_folder.hide()
         self.export_b.setEnabled(False)
 
         def prog(f):
-            ui(lambda: self.ex_prog.setValue(int(f * 100)))
+            ui(lambda: work.tell(None, f))
+
+        def step(n):
+            if n == 2 and two:
+                ui(lambda: work.on and work.begin(words[2]))
 
         def job():
             return ve.export(snap, out, progress=prog, stop=stop, preset=o["preset"], quality=o["quality"],
-                             size=o["size"], fps=o["fps"], gpu=o["gpu"], zone=o["zone"], loudness=o.get("loudness"))
+                             size=o["size"], fps=o["fps"], gpu=o["gpu"], zone=o["zone"], loudness=o.get("loudness"),
+                             on_step=step)
 
         def done(path):
+            work.end()
             self.export_b.setEnabled(True)
             self.ex_label.setText(f"✓ Exported {os.path.basename(path)}")
+            offer = getattr(self.window(), "offer_next", None)
+            if offer is not None:
+                offer(path, "saved", ("editor",))
             self.ex_prog.hide()
             self.ex_stop.hide()
             self.ex_open.show()
             self.ex_folder.show()
 
         def failed(msg):
+            work.end()
+            self.ex_stop.setEnabled(True)
             self.export_b.setEnabled(True)
             self.ex_prog.hide()
             self.ex_stop.hide()
             self.ex_label.setText("Export stopped." if "Stopped" in msg else f"Export failed: {msg[-300:]}")
         run_in_thread(job, done, failed)
+
+    def _stop_export(self):
+        if self._export_stop is not None and not self._export_stop.is_set():
+            self._export_stop.set()
+            self.ex_work.end()
+            self.ex_stop.setEnabled(False)                      # (pressed: it is heard)
+            self.ex_label.setText("Stopping…")
 
     def _open_export(self, folder: bool):
         from .. import system
@@ -6251,81 +7522,112 @@ class EditorTab(QWidget):
 
 
 # ====================================================================== the page
-class VideoPage(QWidget):
+class VideoPage(QWidget, Stepwise):
     """Video & Audio: the Editor (Phase 36) and the batch tools (convert, compress, GIF, merge …) side by side."""
 
-    def __init__(self, converter_tab, settings: Settings, parent=None):
+    def __init__(self, converter_tab, settings: Settings, parent=None, in_steps: bool = False):
         super().__init__(parent)
+        self.start_making(self._make(converter_tab, settings), in_steps)
+
+    def _make(self, converter_tab, settings: Settings):
         from .quick_edit import QuickEditTab
         self.s = settings
+        self.setAcceptDrops(True)               # 30 Dec 2026: anywhere on the page, also in a window of its own
+        self.drop_frame = drops.DropFrame(self)
+        self._half: EditorTab | None = None     # Phase 140: … being made, a step at a time
         self._editor: EditorTab | None = None   # Phase 92: the Editor (0.8 s of widgets) is made when first needed –
-        self.editor_box = QWidget()             # opened, or in idle time – so Video & Audio opens at once
+        self.editor_box = QWidget(objectName="mediaRoom")   # (Phase 141: pure grey around the video)
+        self.editor_box.setAttribute(Qt.WA_StyledBackground, True)
+        # opened, or in idle time – so Video & Audio opens at once
         eb = QVBoxLayout(self.editor_box)
         eb.setContentsMargins(0, 0, 0, 0)
         self.converter = converter_tab
-        self.quick = QuickEditTab(settings)                     # Phase 85: the one-click front door
+        self.quick = QuickEditTab(settings, in_steps=True)      # Phase 85: the one-click front door
+        while self.quick.make_more():
+            yield
+        yield
         self.tabs = QTabWidget()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.tabs)
         self.tabs.addTab(self.quick, theme.icon("wand-sparkles"), "Quick edit")
         self.tabs.addTab(self.editor_box, theme.icon("movie-open-edit-outline"), "Editor")
+        yield
         self.tabs.addTab(converter_tab, theme.icon("swap-horizontal-bold"), "Convert && batch tools")
-        # 7 Dec 2026 (the owner, before the first public release): the Editor is marked Beta – a small badge on its
-        # tab and, above it, a note saying plainly what that means, with a way to report problems
-        from PySide6.QtWidgets import QTabBar
-        self.beta_pill = QLabel("BETA", objectName="betaPill")
-        self.beta_pill.setToolTip("Still being finished – save your work often")
-        self.tabs.tabBar().setTabButton(self.tabs.indexOf(self.editor_box), QTabBar.RightSide, self.beta_pill)
-        self.beta_note = self._beta_note()               # (at the tab row's right end – no height of its own:
-        self.tabs.setCornerWidget(self.beta_note, Qt.TopRightCorner)   # the Editor must still fit 1366 × 768)
-        self.tabs.currentChanged.connect(self._show_beta_note)
         self.tabs.currentChanged.connect(lambda i: self.tabs.widget(i) is self.editor_box and
                                          self.editor.offer_restore())
         self.tabs.currentChanged.connect(self._only_shown_counts)   # (Phase 89: a laptop's 768-pixel screen)
         self._only_shown_counts(self.tabs.currentIndex())
         self.quick.fine_tune.connect(self.open_in_editor)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(self.tabs)
+        lst = getattr(converter_tab, "files", None)
+        for box in [self.quick.drop] + ([lst, lst.viewport(), converter_tab.out] if lst is not None else []):
+            box.setAcceptDrops(False)                           # (the page takes it, and its frame shows that)
 
-    def _beta_note(self) -> QWidget:
-        """"Beta – still being finished", Report a problem, and ✕ (gone for good, Settings remembers) – shown with
-        the Editor."""
-        from .. import ISSUES_PAGE
-        bar = QWidget(objectName="betaNote")
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(6, 0, 4, 0)
-        row.setSpacing(6)
-        text = QLabel("The Editor is in beta – some parts are still being finished. Save your project often.",
-                      objectName="hint")
-        report = QToolButton()
-        report.setText("Report a problem")
-        report.setIcon(theme.icon("message-alert-outline"))
-        report.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        report.setAutoRaise(True)
-        report.setToolTip("Opens Rangvo's issue page on GitHub")
-        report.clicked.connect(lambda: __import__("webbrowser").open(ISSUES_PAGE))
-        close = QToolButton()
-        close.setIcon(theme.icon("close"))
-        close.setAutoRaise(True)
-        close.setToolTip("Hide this note")
-        close.clicked.connect(self._hide_beta_note)
-        row.addWidget(text, 0, Qt.AlignVCenter)
-        row.addWidget(report, 0, Qt.AlignVCenter)
-        row.addWidget(close, 0, Qt.AlignVCenter)
-        self.beta_text, self.beta_report_b, self.beta_close_b = text, report, close
-        bar.setVisible(False)
-        return bar
+    # ---- 30 Dec 2026: a file dropped anywhere on the page goes to the tab that is open
+    not_here = Signal(list, str)                                # (files it can't use, the place: quick / editor / convert)
 
-    def _show_beta_note(self, *_a) -> None:
-        self.beta_note.setVisible(bool(getattr(self.s, "editor_beta_note", True)) and self.editor_shown())
+    def drop_place(self) -> str:
+        w = self.tabs.currentWidget()
+        return "editor" if w is self.editor_box else "quick" if w is self.quick else "convert"
 
-    def _hide_beta_note(self) -> None:
-        from .. import config
-        self.beta_note.hide()
-        self.s.editor_beta_note = False
-        try:
-            config.save(self.s)
-        except Exception:  # noqa: BLE001 - (not saved: it shows again next time, nothing else)
-            pass
+    def take_drop(self, files: list[str], pos=None) -> None:
+        """`pos`: where on the page – a picture dropped on the Editor's monitor goes on the video just there."""
+        self.drop_frame.done()
+        place = self.drop_place()
+        if place == "editor":
+            self.editor.take_files(files, on_picture=self._on_monitor(pos))
+            return
+        mine, rest = drops.split(files, place)
+        if place == "quick":
+            songs = [f for f in mine if drops.ext_of(f) in ve.AUDIO_EXTS]
+            if songs:
+                self.quick.use_music(songs[0])
+            mine = [f for f in mine if f not in songs]
+        if mine:
+            (self.quick if place == "quick" else self.converter).add_files(mine)
+        if rest:
+            self.not_here.emit(rest, place)
+
+    def to_editor(self, files: list[str]) -> None:
+        """Quick edit's work and these files (a logo, subtitles) go on together in the Editor."""
+        what = [self.quick.result["project"].copy()] if self.quick.result is not None else list(self.quick.files)
+        if what and not self.editor.project.clips:
+            self.open_in_editor(what, then=lambda: self.editor.take_files(files, on_picture=()))
+        else:
+            self.show_editor()
+            self.editor.take_files(files, on_picture=() if self.editor.project.clips else None)
+
+    def _on_monitor(self, pos) -> tuple | None:
+        """The place in the film's picture under this point of the page, None beside it."""
+        if pos is None or self._editor is None or not self._editor.project.clips:
+            return None
+        cv = self._editor.monitor.canvas
+        at = QPointF(cv.mapFrom(self, pos))
+        return cv.to_project(at) if cv.isVisible() and cv.frame_rect().contains(at) else None
+
+    def drag_over(self, files=(), pos=None) -> None:
+        if not self.drop_frame.isVisible():
+            vhelper.warm()                                         # (30 Dec 2026: ready to read the files when they are dropped)
+        place = self.drop_place()
+        self.drop_frame.over(drops.words(files, place, on_video=self._on_monitor(pos) is not None))
+
+    def dragEnterEvent(self, e):
+        files = drops.files_in(e.mimeData())
+        if files:
+            e.acceptProposedAction()
+            self.drag_over(files, e.position().toPoint())
+
+    def dragMoveEvent(self, e):
+        self.dragEnterEvent(e)
+
+    def dragLeaveEvent(self, _e):
+        self.drop_frame.left()
+
+    def dropEvent(self, e):
+        files = drops.files_in(e.mimeData())
+        if files:
+            e.acceptProposedAction()
+            self.take_drop(files, e.position().toPoint())
 
     @property
     def editor(self) -> "EditorTab":
@@ -6334,11 +7636,23 @@ class VideoPage(QWidget):
             from PySide6.QtWidgets import QApplication
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                self._editor = EditorTab(self.s)
-                self.editor_box.layout().addWidget(self._editor)
+                if self._half is None:
+                    self._begin_editor()
+                self._half.finish_making()
+                self._editor_ready()
             finally:
                 QApplication.restoreOverrideCursor()
         return self._editor
+
+    def _begin_editor(self) -> None:
+        with theme.building():
+            self._half = EditorTab(self.s, self.editor_box, in_steps=True)     # (in its place from the start)
+            self.editor_box.layout().addWidget(self._half)
+            self._half.not_here.connect(lambda files: self.not_here.emit(files, "editor"))
+
+    def _editor_ready(self) -> None:
+        self._editor, self._half = self._half, None
+        self._editor.show()
 
     @property
     def editor_made(self) -> bool:
@@ -6348,11 +7662,21 @@ class VideoPage(QWidget):
         return self.tabs.currentWidget() is self.editor_box
 
     def prebuild(self) -> bool:
-        """Idle time: make the Editor now (True when there was something to make)."""
-        if self._editor is None:
-            _ = self.editor
+        """Idle time: the next step of making the Editor (True while there is something to make)."""
+        if self._editor is not None:
+            return False
+        if self._half is None:
+            self._begin_editor()
             return True
-        return False
+        try:
+            if not self._half.make_more():
+                self._editor_ready()
+        except Exception:                       # (never kept half-made: opening the Editor starts afresh)
+            self._half.hide()
+            self._half.deleteLater()
+            self._half = None
+            raise
+        return True
 
     def _only_shown_counts(self, cur: int):
         """The tabs not shown don't set how small the window can be (the batch tools need more height than the
@@ -6368,7 +7692,7 @@ class VideoPage(QWidget):
     def show_convert(self):
         self.tabs.setCurrentWidget(self.converter)
 
-    def open_in_editor(self, what: list):
+    def open_in_editor(self, what: list, then=None):
         """Quick edit → Fine-tune in the Editor: its result (a timeline) or, before it made one, the videos."""
         ed = self.editor
         if not ed.keep_changes():
@@ -6377,10 +7701,12 @@ class VideoPage(QWidget):
             ed._set_project(what[0])
             ed.dirty = True
             ed.say("Your quick edit – every cut, caption and setting can be changed here (Ctrl+S saves the project)")
+            if then is not None:
+                then()
         else:
             ed._set_project(ve.Project.new())
             v1 = ed.project.tracks_of("video")[-1].id
-            ed.import_files([f for f in what if os.path.isfile(f)], place=(v1, 0.0))
+            ed.import_files([f for f in what if os.path.isfile(f)], place=(v1, 0.0), then=then)
         self.tabs.setCurrentWidget(self.editor_box)
 
     def show_editor(self):
@@ -6394,4 +7720,7 @@ class VideoPage(QWidget):
             QTimer.singleShot(200, self.editor.offer_restore)
 
     def shutdown(self) -> bool:
-        return self._editor.shutdown() if self._editor is not None else True
+        if self._editor is not None and not self._editor.shutdown():
+            return False
+        self.quick.shutdown()                                      # (Phase 130: Quick edit's player)
+        return True

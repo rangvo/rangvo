@@ -255,16 +255,18 @@ def test_the_page_shows_progress_and_what_you_have(app, settings, tmp_path, monk
     it = next(iter(m.items.values()))
     assert it.url == a.url + "?final" and it.page_url == a.url                 # found again by the result
     assert wait(app, lambda: p.table.item(0, fp.C_STATE).text() == "Waiting…", 5)
-    assert not p.panel.get_b.isEnabled() and p.panel.prog.isVisible()
+    assert p.panel.get_b.state == "waiting" and p.panel.prog.isVisible()    # (Phase 141: a click on it pauses)
     assert "Status column" in p.status.text()
     it.status, it.downloaded, it.size = "downloading", 450, 1000
     assert wait(app, lambda: p.table.item(0, fp.C_STATE).text() == "⬇ 45 %", 5)
-    assert p.panel.get_b.text() == "Downloading… 45 %" and p.panel.prog.value() == 450
+    assert p.panel.get_b.text() == "Downloading 45 %" and p.panel.get_b.value == 0.45 and p.panel.prog.value() == 450
     f_path = tmp_path / "new.pdf"
     f_path.write_bytes(b"%PDF")
     it.status, it.path, it.filename = "completed", str(f_path), "new.pdf"
     assert wait(app, lambda: p.table.item(0, fp.C_STATE).text() == "✓ Downloaded", 5)
-    assert p.panel.get_b.text() == "Open" and "Downloaded" in p.panel.state_l.text() and p.panel.state_l.toolTip() == str(f_path)
+    assert p.panel.get_b.text() == "Saved"                                    # (Phase 141: for 2.2 s, then Open)
+    assert wait(app, lambda: p.panel.get_b.text() == "Open", 5)
+    assert "Downloaded" in p.panel.state_l.text() and p.panel.state_l.toolTip() == str(f_path)
     assert not p._state_timer.isActive()                          # (nothing busy any more: the timer rests)
     # pressing Download again on a file you have asks first – No: nothing is added
     monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.exec", lambda self: 65536)          # No
@@ -278,7 +280,7 @@ def test_the_page_shows_progress_and_what_you_have(app, settings, tmp_path, monk
     it2 = list(m.items.values())[-1]
     it2.status, it2.downloaded, it2.size = "paused", 1, 4
     p.refresh_states()
-    assert p.panel.get_b.text() == "Resume the download"
+    assert p.panel.get_b.text() == "Resume · 25 %"
     p.panel.get_b.click()
     assert m.started == [it2.id]
     p.close()

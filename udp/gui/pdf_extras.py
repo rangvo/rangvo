@@ -136,7 +136,7 @@ class FormsTool(Tool):
         self.flatten.setToolTip("Flatten")
         clear = QPushButton("Clear answers")
         clear.clicked.connect(self._clear_answers)
-        self.save_fill = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save filled copy",
+        self.save_fill = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save filled copy",
                                      objectName="primary")
         self.save_fill.clicked.connect(self._save_filled)
         many = QPushButton(theme.icon("table-arrow-right"), "Fill many from a spreadsheet…")
@@ -192,7 +192,7 @@ class FormsTool(Tool):
         row.addWidget(rem)
         row.addStretch()
         v.addLayout(row)
-        self.save_form = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save the form",
+        self.save_form = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save the form",
                                      objectName="primary")
         self.save_form.clicked.connect(self._save_form)
         v.addWidget(QLabel("<b>3. Save</b> – a new file next to the original"))
@@ -617,7 +617,7 @@ class FormsTool(Tool):
                         continue
                     hot = f.name == highlight
                     c.overlays.append((r, QColor(79, 140, 255, 70 if hot else 25),
-                                       QColor(theme.ACCENT) if hot else QColor(79, 140, 255, 140)))
+                                       QColor(theme.MARK) if hot else QColor(79, 140, 255, 140)))
         c.update()
 
 
@@ -823,13 +823,18 @@ class CertPicker(QWidget):
     def spec(self) -> dict | None:
         """The signer for pdf_sign.sign – None (and a message box) when something is missing."""
         d = self.box.currentData() or ""
-        if not d or d.startswith("@"):
-            QMessageBox.information(self, "Sign", "Choose a certificate – or make your own.")
+        if not d or d.startswith("@"):                       # 30 Dec 2026: before, a message; now the next step itself:
+            if self.box.count() > 3 and not self.box.itemData(0):        # none on this PC yet → the window that makes one
+                self.box.setCurrentIndex(self.box.findData("@make"))
+                self._activated(0)
+            else:
+                self.box.showPopup()
             return None
         if not self.secret.text():
-            QMessageBox.information(self, "Sign", "Type the " + ("token's PIN." if d.startswith("token:") else
-                                                                "certificate's password."))
+            from PySide6.QtWidgets import QToolTip
             self.secret.setFocus()
+            QToolTip.showText(self.secret.mapToGlobal(self.secret.rect().bottomLeft()), "Type the token's PIN" if
+                              d.startswith("token:") else "Type the certificate's password", self.secret)
             return None
         self.s.sign_with = d
         if d.startswith("token:"):
@@ -887,7 +892,7 @@ class SignTool(Tool):
         self.lock.addItem("Lock – no changes at all", "all")
         self.stamp_time = QCheckBox("Time stamp from a free server (online – DigiCert)")
         self.stamp_time.setToolTip("Time stamp")
-        self.go = QPushButton(theme.icon("draw-pen", "#ffffff"), "Sign && save", objectName="primary")
+        self.go = QPushButton(theme.icon("draw-pen", "ON_ACCENT"), "Sign && save", objectName="primary")
         self.go.clicked.connect(self._sign)
         g2 = QGroupBox("Sign it")
         f = QFormLayout(g2)
@@ -1045,7 +1050,7 @@ class SignTool(Tool):
                 if place[0] != self.view.pno and self.doc:
                     self.view.go(place[0])
                 if place[0] == self.view.pno:
-                    c.overlays = [(place[1], QColor(79, 140, 255, 40), QColor(theme.ACCENT))]
+                    c.overlays = [(place[1], QColor(79, 140, 255, 40), QColor(theme.MARK))]
         c.update()
 
     def _sign(self):
@@ -1130,7 +1135,7 @@ class BatchTool(Tool):
         self.signed_too = QCheckBox("Signed files too (their signatures will no longer be valid)")
         self.skip_done = QCheckBox("Skip files already done (the result is there)")
         self.skip_done.setChecked(True)
-        self.go = QPushButton(theme.icon("play", "#ffffff"), "Start", objectName="primary")
+        self.go = QPushButton(theme.icon("play", "ON_ACCENT"), "Start", objectName="primary")
         self.go.clicked.connect(self._start)
         self.stop_b = QPushButton(theme.icon("stop"), "Stop")
         self.stop_b.setEnabled(False)

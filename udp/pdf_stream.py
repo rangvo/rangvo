@@ -78,6 +78,8 @@ class Placed:
     start: int
     end: int
     xref: int
+    ctm: tuple = ()             # 30 Dec 2026: how it is placed (PDF user space), for place()
+    clipped: bool = False       # … seen through a cut-out (a clipping path): it can't simply go elsewhere
 
 
 # ------------------------------------------------------------------ tokens
@@ -286,7 +288,7 @@ def read(page: fitz.Page, clean: bool = True) -> Content | None:
     out = Content(xref, data)
     ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     looks = _looks_of(page) if b" gs" in data or b"\ngs" in data else {}
-    soft, alpha = False, 1.0
+    soft, alpha, clip = False, 1.0, False
     stack = []
     nums: list[float] = []
     names: list[bytes] = []
@@ -310,16 +312,18 @@ def read(page: fitz.Page, clean: bool = True) -> Content | None:
         elif op == b"ET":
             in_text = False
         elif op == b"q":
-            stack.append((ctm, soft, alpha))
+            stack.append((ctm, soft, alpha, clip))
         elif op == b"Q":
             if stack:
-                ctm, soft, alpha = stack.pop()
+                ctm, soft, alpha, clip = stack.pop()
         elif op == b"gs" and names:
             sm, ca = looks.get(names[-1], (None, None))
             if sm is not None:
                 soft = sm
             if ca is not None:
                 alpha = ca
+        elif op in (b"W", b"W*"):
+            clip = True
         elif op == b"cm" and len(nums) >= 6:
             ctm = _mul(tuple(nums[-6:]), ctm)
         elif op == b"BI":
@@ -365,7 +369,8 @@ def read(page: fitz.Page, clean: bool = True) -> Content | None:
             m = ctm
             r = _box([_apply(m, 0, 0), _apply(m, 1, 1), _apply(m, 1, 0), _apply(m, 0, 1)], to_page)
             start = data.rfind(b"/" + names[-1], 0, s)
-            out.pictures.append(Placed(r, start if start >= 0 else s, e, pics[names[-1].decode("latin-1")]))
+            out.pictures.append(Placed(r, start if start >= 0 else s, e, pics[names[-1].decode("latin-1")],
+                                       tuple(ctm), clip))
         elif op == b"Do" and names:
             name = names[-1].decode("latin-1")
             fx = forms.get(name)
@@ -426,6 +431,25 @@ def change(page: fitz.Page, content: Content, hide=(), drop=()) -> int:
     if cuts:
         page.parent.update_stream(content.xref, _splice(content.data, cuts))
     return len(cuts)
+
+
+def place(page: fitz.Page, content: Content, item: Placed, new) -> bool:
+    """30 Dec 2026: a picture put into another box without leaving its place in the pile – what lay over it still does. (Taken
+    out and placed again it came to lie on top of everything.) Its pixels stay the very same object. False: not possible here."""
+    new, old = fitz.Rect(new), fitz.Rect(item.rect)
+    if not content.xref or item.clipped or len(item.ctm) != 6 or old.is_empty or new.is_empty:
+        return False
+    page_m = fitz.Matrix(page.transformation_matrix)
+    kx, ky = new.width / old.width, new.height / old.height
+    go = page_m * fitz.Matrix(kx, 0, 0, ky, new.x0 - old.x0 * kx, new.y0 - old.y0 * ky) * ~page_m
+    was = fitz.Matrix(*item.ctm)
+    if abs(was.a * was.d - was.b * was.c) < 1e-9:
+        return False
+    m = was * go * ~was
+    show = content.data[item.start:item.end]
+    wrap = b"q " + b" ".join(fine(v) for v in m) + b" cm " + show + b" Q"
+    page.parent.update_stream(content.xref, _splice(content.data, [(item.start, item.end, wrap)]))
+    return True
 
 
 def only_drawings(doc: fitz.Document, xref: int, depth: int = 0) -> bool:
@@ -607,6 +631,11 @@ def _num_list(src: str, n: int) -> list[float] | None:
     return [float(v) for v in vals[:n]] if len(vals) >= n else None
 
 
+def fine(v: float) -> bytes:
+    """A number of a matrix with all the places it needs (a picture is one unit wide: 0.000001 of it is seen at 3 m)."""
+    return (b"%.10f" % v).rstrip(b"0").rstrip(b".") or b"0"
+
+
 def _fmt(v: float) -> bytes:
     return (b"%.6f" % v).rstrip(b"0").rstrip(b".") or b"0"
 
@@ -647,7 +676,7 @@ def unpack_text_forms(page: fitz.Page, passes: int = 4) -> int:
                 continue
             m = _num_list(doc.xref_get_key(xref, "Matrix")[1], 6) or [1, 0, 0, 1, 0, 0]
             bb = _num_list(doc.xref_get_key(xref, "BBox")[1], 4)
-            head = b"q " + b" ".join(_fmt(v) for v in m) + b" cm "
+            head = b"q " + b" ".join(fine(v) for v in m) + b" cm "
             if bb:
                 x0, y0, x1, y1 = bb
                 head += b" ".join(_fmt(v) for v in (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))) + \

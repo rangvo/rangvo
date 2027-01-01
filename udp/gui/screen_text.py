@@ -126,7 +126,7 @@ class SnipOverlay(QWidget):
                     src = QRect(round((inter.x() - g.x()) * k), round((inter.y() - g.y()) * k),
                                 round(inter.width() * k), round(inter.height() * k))
                     p.drawPixmap(inter, pix, src)
-            p.setPen(QPen(QColor(theme.ACCENT), 2))
+            p.setPen(QPen(QColor(theme.MARK), 2))
             p.drawRect(local.adjusted(0, 0, -1, -1))
         else:
             p.setPen(QColor("#ffffff"))

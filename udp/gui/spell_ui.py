@@ -28,6 +28,9 @@ class SpellHighlighter(QSyntaxHighlighter):
     def __init__(self, doc):
         super().__init__(doc)
         self._waiting = False
+        self.base: list = []                                   # (31 Dec 2026: the look the letters have anyway – [(from, how many, format)] in
+        #                                                        the whole text. A checker replaces every format it doesn't set itself:
+        #                                                        the letters of a scan's line lost their size and width with it)
         self.wrong = QTextCharFormat()
         self.wrong.setUnderlineStyle(QTextCharFormat.SpellCheckUnderline)
         self.wrong.setUnderlineColor(RED)
@@ -36,6 +39,11 @@ class SpellHighlighter(QSyntaxHighlighter):
         self.sentence.setUnderlineColor(BLUE)
 
     def highlightBlock(self, text: str):
+        at, n = self.currentBlock().position(), len(text)
+        for a, k, fmt in self.base:
+            x0, x1 = max(a - at, 0), min(a + k - at, n)
+            if x1 > x0:
+                self.setFormat(x0, x1 - x0, fmt)
         if not text or not enabled() or self.document().characterCount() > LONG_TEXT:
             return
         sp = spelling.get(wait=False)
@@ -45,7 +53,14 @@ class SpellHighlighter(QSyntaxHighlighter):
                 QTimer.singleShot(300, self._again)
             return
         for a, b, _w, kind in sp.check(text):
-            self.setFormat(a, b - a, self.wrong if kind == "spelling" else self.sentence)
+            mark = self.wrong if kind == "spelling" else self.sentence
+            if not self.base:
+                self.setFormat(a, b - a, mark)
+                continue
+            for i in range(a, b):
+                f = QTextCharFormat(self.format(i))
+                f.merge(mark)
+                self.setFormat(i, 1, f)
 
     def _again(self):
         self._waiting = False

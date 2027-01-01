@@ -29,13 +29,15 @@ def _scanned_pdf(path: str) -> bool:
         return False
 
 
-def steps_for(path: str, how: str = "download") -> list[tuple[str, str, str]]:
+def steps_for(path: str, how: str = "download", skip=()) -> list[tuple[str, str, str]]:
     """[(label, icon, where)] – the usual next steps for this file, best first (at most three)."""
     ext = os.path.splitext(path or "")[1].lower()
     out: list[tuple[str, str, str]] = []
     if ext in CATEGORIES["Video"]:
         if how == "recording":
             out += [("Cut the pauses", "content-cut", "quick:talk"), ("Make it look good", "auto-fix", "quick:look")]
+        elif how == "saved":
+            out.append(("Play", "play-circle-outline", "player"))
         else:
             out += [("Make a Short", "cellphone", "quick:short"), ("Make it look good", "auto-fix", "quick:look")]
         out.append(("Edit in the Editor", "movie-open-edit-outline", "editor"))
@@ -48,8 +50,9 @@ def steps_for(path: str, how: str = "download") -> list[tuple[str, str, str]]:
     elif ext in BOOK_EXTS:
         out.append(("Read", "book-open-variant", "library"))
     elif ext in CATEGORIES["Images"]:
-        out.append(("Edit / convert", "image-edit-outline", "images"))
-    return out[:3]
+        out += [("Crop or edit the page", "crop", "pdf:edit"), ("Enhance", "auto-fix", "images:enhance"),
+                ("Convert", "image-edit-outline", "images")]
+    return [s for s in out if s[2] not in skip][:3]
 
 
 class NextStepBar(QFrame):
@@ -76,8 +79,9 @@ class NextStepBar(QFrame):
         self.timer.timeout.connect(self.hide)
         self.hide()
 
-    def offer(self, path: str, how: str = "download") -> bool:
-        steps = steps_for(path, how)
+    def offer(self, path: str, how: str = "download", skip=()) -> bool:
+        """how: "download", "recording" or "saved" (30 Dec 2026: what another part made); skip: the places it comes from."""
+        steps = steps_for(path, how, skip)
         if not steps or not os.path.isfile(path):
             return False
         self.path = path
@@ -85,7 +89,7 @@ class NextStepBar(QFrame):
         name = os.path.basename(path)
         if len(name) > 48:
             name = name[:30] + "…" + name[-14:]
-        self.text.setText(f"✓ {name} {'recorded' if how == 'recording' else 'downloaded'} – next:")
+        self.text.setText(f"✓ {name} {'recorded' if how == 'recording' else 'saved' if how == 'saved' else 'downloaded'} – next:")
         self.text.setToolTip(path)
         for b, step in zip(self.buttons, steps + [None] * 3):
             b.setVisible(step is not None)
@@ -95,7 +99,7 @@ class NextStepBar(QFrame):
                 b.setIcon(theme.icon(icon))
                 b.setProperty("where", where)
         self.show()
-        self.timer.start()
+        self.timer.start(SHOW_MS)
         return True
 
     def notice(self, text: str, label: str, fn) -> None:
@@ -112,6 +116,16 @@ class NextStepBar(QFrame):
         self._notice_fn = fn
         self.timer.stop()
         self.show()
+
+    def told(self, text: str, label: str, icon: str, fn) -> bool:
+        """30 Dec 2026: something happened on another page – one button goes there, and it leaves by itself. False: a message
+        that waits for an answer stands here, it stays."""
+        if self.isVisible() and getattr(self, "_notice_fn", None) is not None and not self.timer.isActive():
+            return False
+        self.notice(text, label, fn)
+        self.buttons[0].setIcon(theme.icon(icon))
+        self.timer.start(12_000)
+        return True
 
     def _go(self, where: str):
         fn = getattr(self, "_notice_fn", None)

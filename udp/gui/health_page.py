@@ -30,6 +30,9 @@ class HealthPage(QWidget):
         self.found: list[health.Leftover] = []
         lay = QVBoxLayout(self)
 
+        from .update_box import UpdateBox                    # 31 Dec 2026: Rangvo itself
+        self.update_box = UpdateBox(settings, self)
+        lay.addWidget(self.update_box)
         lay.addWidget(QLabel("<b>What the app is built with</b>"))
         self.comp = QTreeWidget()
         self.comp.setHeaderLabels(["Part", "Version", "Notes"])

@@ -470,4 +470,6 @@ class LayoutManager:
         scr = (win.screen() or QGuiApplication.primaryScreen()).availableGeometry()
         w, h = min(1320, scr.width() - 40), min(820, scr.height() - 40)
         win.setGeometry(scr.x() + (scr.width() - w) // 2, scr.y() + (scr.height() - h) // 2, w, h)
+        if win.s.menu_hidden:
+            win.set_menu_hidden(False)                          # (Phase 138: the side menu too)
         win.layout_changed()

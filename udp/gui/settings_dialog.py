@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import copy
+import functools
 
 from PySide6.QtCore import Qt, QTime
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGroupBox,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QPlainTextEdit, QPushButton, QSpinBox, QTimeEdit,
                                QToolButton, QVBoxLayout, QWidget)
+from shiboken6 import isValid
 
 from .. import system
 from ..config import Settings
@@ -44,17 +46,43 @@ class SectionList(QWidget):
         self.list.setFixedWidth(214)                # (106.1: "Features & engines" whole at 125 % too)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)     # (Phase 95: no stray scroll bar)
         self.stack = QStackedWidget()
-        self.list.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self._later: dict[int, object] = {}         # Phase 140: row → what makes that section, until it is first shown
+        self.list.currentRowChanged.connect(self._show_row)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.list)
         lay.addWidget(self.stack, 1)
 
-    def addTab(self, w, name):
-        from PySide6.QtWidgets import QListWidgetItem, QScrollArea, QFrame
+    def _show_row(self, i: int) -> None:
+        self.make(i)
+        self.stack.setCurrentIndex(i)
+
+    def make(self, i: int) -> None:
+        """Phase 140 (freezes.log: Settings held the window for 1.1–1.4 s, all 14 sections were made to show one)."""
+        fn = self._later.pop(i, None)
+        if fn is None:
+            return
+        with theme.building():
+            w = fn()
+            theme.style_lists(w)
+        self._fill(self.stack.widget(i), w)
+
+    def add_later(self, make, name) -> None:
+        from PySide6.QtWidgets import QFrame, QListWidgetItem, QScrollArea
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.NoFrame)
+        self._later[self.stack.count()] = make
+        self.stack.addWidget(area)
+        self.list.addItem(QListWidgetItem(theme.icon(self.ICONS.get(name, "cog-outline")), name))
+
+    def addTab(self, w, name):
+        self.add_later(lambda: w, name)
+        self.make(self.count() - 1)
+        if self.list.currentRow() < 0:
+            self.list.setCurrentRow(0)
+
+    def _fill(self, area, w) -> None:
         # Phase 95 (the owner: "the options are not readable"): the page was wider than the window and its right
         # side was simply cut off (no scroll bar) – long lines now wrap, and anything still too wide can be scrolled
         # to instead of being hidden
@@ -68,13 +96,12 @@ class SectionList(QWidget):
         holder = QWidget()
         hl = _V(holder)
         hl.setContentsMargins(0, 0, 0, 0)
-        hl.addWidget(w)
+        area.setWidget(holder)                           # (Phase 140: first the frame, then what is in it – styled once)
+        with theme.building():                           # (500 events; each waited its turn while another section still
+            w.hide()                                     #  added up the disk use in a thread: 0.2 s)
+            hl.addWidget(w)
         hl.addStretch(1)
-        area.setWidget(holder)
-        self.list.addItem(QListWidgetItem(theme.icon(self.ICONS.get(name, "cog-outline")), name))
-        self.stack.addWidget(area)
-        if self.list.currentRow() < 0:
-            self.list.setCurrentRow(0)
+        w.show()
 
     def count(self):
         return self.list.count()
@@ -86,7 +113,22 @@ class SectionList(QWidget):
         self.list.setCurrentRow(i)
 
 
+@functools.cache
+def _fields_of(method: str) -> frozenset:
+    """The names a section's method gives to its fields (every `self.name = …` in it)."""
+    import dis
+    code = getattr(SettingsDialog, method).__code__
+    return frozenset(i.argval for i in dis.get_instructions(code) if i.opname == "STORE_ATTR")
+
+
 class SettingsDialog(QDialog):
+    # the sections, and what makes each (Phase 140: when it is first shown – or when one of its fields is asked for)
+    SECTIONS = (("General", "_general"), ("Connection", "_connection"), ("Video sites", "_media"),
+                ("Torrents", "_torrents"), ("After download", "_after"), ("Rules", "_rules"), ("Scheduler", "_scheduler"),
+                ("Browser", "_browser"), ("Remote", "_remote"), ("Library", "_library"), ("Player", "_player"),
+                ("Help & tips", "_player_keys"),           # (Phase 63: was "Player keys"; 88: "Help & tips")
+                ("Features & engines", "_features"), ("Updates & health", "_health"))
+
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
@@ -95,26 +137,10 @@ class SettingsDialog(QDialog):
         self.s = copy.deepcopy(settings)
         tabs = SectionList()
         self.sections = tabs
-        tabs.addTab(self._general(), "General")
-        tabs.addTab(self._connection(), "Connection")
-        tabs.addTab(self._media(), "Video sites")
-        tabs.addTab(self._torrents(), "Torrents")
-        tabs.addTab(self._after(), "After download")
-        from .rules_editor import RulesEditor
-        self.rules = RulesEditor(self.s)
-        tabs.addTab(self.rules, "Rules")
-        tabs.addTab(self._scheduler(), "Scheduler")
-        tabs.addTab(self._browser(), "Browser")
-        tabs.addTab(self._remote(), "Remote")
-        tabs.addTab(self._library(), "Library")
-        tabs.addTab(self._player(), "Player")
-        tabs.addTab(self._player_keys(), "Help & tips")      # (Phase 63: was "Player keys"; 88: "Help & tips")
-        from .features_page import FeaturesPage              # Phase 74: packs, shared engines, disk use
-        self.features = FeaturesPage(self.s)
-        tabs.addTab(self.features, "Features & engines")
-        from .health_page import HealthPage                  # Phase 45
-        self.health = HealthPage(self.s, getattr(parent, "conv", None))
-        tabs.addTab(self.health, "Updates & health")
+        self._parent_conv = getattr(parent, "conv", None)
+        for name, how in self.SECTIONS:
+            tabs.add_later(getattr(self, how), name)
+        tabs.setCurrentIndex(0)
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         save = bb.button(QDialogButtonBox.Save)          # (106.1: Save is the window's one main button)
         save.setObjectName("primary")
@@ -126,6 +152,34 @@ class SettingsDialog(QDialog):
         lay.addWidget(bb)
 
     # ---------------------------------------------------------------- tabs
+    def made(self, name: str) -> bool:
+        """Whether a section was opened (or asked for) in this window – only then can anything in it have changed."""
+        return [n for n, _h in self.SECTIONS].index(name) not in self.sections._later
+
+    def __getattr__(self, name: str):
+        """A field of a section that isn't made yet: the section is made now (`dialog.proxy` → Connection)."""
+        if not name.startswith("_") and "sections" in self.__dict__:
+            for i, (_n, how) in enumerate(self.SECTIONS):
+                if i in self.sections._later and name in _fields_of(how):
+                    self.sections.make(i)
+                    return getattr(self, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _rules(self):
+        from .rules_editor import RulesEditor
+        self.rules = RulesEditor(self.s)
+        return self.rules
+
+    def _features(self):
+        from .features_page import FeaturesPage              # Phase 74: packs, shared engines, disk use
+        self.features = FeaturesPage(self.s)
+        return self.features
+
+    def _health(self):
+        from .health_page import HealthPage                  # Phase 45
+        self.health = HealthPage(self.s, self._parent_conv)
+        return self.health
+
     def _general(self):
         w = QWidget()
         f = QFormLayout(w)
@@ -171,7 +225,7 @@ class SettingsDialog(QDialog):
         self.autostart.setEnabled(system.IS_WIN)
         self.skin = QComboBox()
         for name in theme.SKINS:
-            self.skin.addItem(theme.icon("palette-outline", theme.SKINS[name]["ACCENT"]), name, name)
+            self.skin.addItem(theme.skin_swatch(name), name, name)     # (Phase 142: the skin itself, small)
         self.skin.setCurrentIndex(max(0, self.skin.findData(self.s.skin)))
         f.addRow("Skin (colours)", self.skin)
         self.your_name = QLineEdit(getattr(self.s, "display_name", ""), placeholderText="optional – e.g. Tanmoy")
@@ -180,6 +234,9 @@ class SettingsDialog(QDialog):
         f.addRow("Your name", self.your_name)
         f.addRow("", self.clip)
         f.addRow("Copied links go to", self.clip_target)
+        self.go_there = QCheckBox("Open the Downloads page after adding links (off: stay on the page you are on)")
+        self.go_there.setChecked(bool(getattr(self.s, "downloads_after_add", False)))
+        f.addRow("", self.go_there)
         self.screen_key = QCheckBox("Ctrl+Alt+T anywhere in Windows: copy text from the screen (drag a box around it)")
         self.screen_key.setChecked(getattr(self.s, "screen_text_hotkey", True))     # (Phase 75)
         self.screen_key.setEnabled(system.IS_WIN)
@@ -271,12 +328,18 @@ class SettingsDialog(QDialog):
         from PySide6.QtWidgets import QDoubleSpinBox
         w = QWidget()
         f = QFormLayout(w)
-        ok_t = torrent_engine.available()
         # 106.1 (the owner: "one home for all engines"): gallery-dl's version and update are in Features & engines
         # only – this page is the torrent settings
-        f.addRow(QLabel(f"Torrent engine (libtorrent): {'ready ✔' if ok_t else 'missing – run setup.bat (needs Python 3.11–3.13)'}"
-                        "<br>Other engines (yt-dlp, gallery-dl …): Settings → Features & engines.",
-                        objectName="hint"))
+        engine = QLabel(objectName="hint")
+
+        def say(state: str) -> None:
+            if isValid(engine):
+                engine.setText(f"Torrent engine (libtorrent): {state}<br>Other engines (yt-dlp, gallery-dl …): Settings → "
+                               "Features & engines.")
+        say("checking…")                             # (Phase 140b: loading it to look held the window 350–400 ms on his PC)
+        run_in_thread(torrent_engine.available, lambda ok: say("ready ✔" if ok else
+                                                               "missing – run setup.bat (needs Python 3.11–3.13)"))
+        f.addRow(engine)
         self.tchoose = QCheckBox("Ask which files to download when a torrent has several")     # Phase 51
         self.tchoose.setChecked(bool(getattr(self.s, "torrent_choose_files", True)))
         self.tchoose.setToolTip("Choose files of a torrent")
@@ -481,17 +544,29 @@ class SettingsDialog(QDialog):
         self.r_addr.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.r_qr = QLabel()
 
+        self.r_qr.setFixedHeight(180)
+
         def update_qr():
-            url = f"http://{lan_ip()}:{self.r_port.value()}/"
-            self.r_addr.setText(f"On your phone open <b>{url}</b> – or scan:")
-            pm = QPixmap()
-            pm.loadFromData(qr_png(url))          # (Phase 92: the address only – the PC is asked to allow the phone)
-            self.r_qr.setPixmap(pm.scaled(180, 180, Qt.KeepAspectRatio))
+            port = self.r_port.value()
+
+            def draw():
+                url = f"http://{lan_ip()}:{port}/"
+                return url, qr_png(url)           # (Phase 92: the address only – the PC is asked to allow the phone)
+
+            def show(got):                        # (Phase 140b: drawn away from the window – 330–400 ms on his PC)
+                if not isValid(w) or port != self.r_port.value():
+                    return
+                self.r_addr.setText(f"On your phone open <b>{got[0]}</b> – or scan:" + note[0])
+                pm = QPixmap()
+                pm.loadFromData(got[1])
+                self.r_qr.setPixmap(pm.scaled(180, 180, Qt.KeepAspectRatio))
+            run_in_thread(draw, show, lambda _m: None)
+        note = [""]
 
         def regen():
             self.r_pin.setText(new_pin())
+            note[0] = "<br><b>The new PIN works after you press Save.</b>"
             update_qr()
-            self.r_addr.setText(self.r_addr.text() + "<br><b>The new PIN works after you press Save.</b>")
         newp.clicked.connect(regen)
         self.r_port.valueChanged.connect(update_qr)
         update_qr()
@@ -851,22 +926,111 @@ class SettingsDialog(QDialog):
         run_in_thread(update_ytdlp, done, fail)
 
     def _save(self):
-        s = self.s
-        if not self.dl_dir.text().strip():
+        """Phase 140: only the sections made in this window are read – in the others nothing can have changed."""
+        if self.made("General") and not self.dl_dir.text().strip():
             QMessageBox.warning(self, "Settings", "Download folder can't be empty.")
             return
+        for name, save in self.SAVERS:
+            if self.made(name):
+                getattr(self, save)(self.s)
+        self.accept()
+
+    SAVERS = (("General", "_save_general"), ("Connection", "_save_connection"),
+              ("Video sites", "_save_media"), ("Torrents", "_save_torrents"),
+              ("After download", "_save_after"), ("Rules", "_save_rules"),
+              ("Scheduler", "_save_scheduler"), ("Browser", "_save_browser"),
+              ("Remote", "_save_remote"), ("Library", "_save_library"),
+              ("Player", "_save_player"), ("Help & tips", "_save_keys"))
+
+    def _save_general(self, s: Settings) -> None:
         s.download_dir = self.dl_dir.text().strip()
         s.use_categories = self.cats.isChecked()
         s.article_format = self.art_fmt.currentData() or "pdf"
         s.max_parallel = self.parallel.value()
         s.connections = self.conns.value()
         s.speed_limit_kbps = self.limit.value()
-        s.mark_of_web = self.motw.isChecked()
-        s.finder_scan_programs = self.scan_progs.isChecked()
-        s.check_download_content = self.content_chk.isChecked()
         s.display_name = " ".join(self.your_name.text().split())[:40]
         if s.display_name:
             s.name_asked = True
+        s.clipboard_monitor = self.clip.isChecked()
+        s.clipboard_target = self.clip_target.currentData()
+        s.downloads_after_add = self.go_there.isChecked()
+        s.skin = self.skin.currentData()
+        s.minimize_to_tray = self.tray.isChecked()
+        s.notify_on_complete = self.notify.isChecked()
+        s.start_minimized = self.startmin.isChecked()
+        s.remember_layout = self.remember.isChecked()
+        s.start_with_windows = self.autostart.isChecked()
+        s.screen_text_hotkey = self.screen_key.isChecked()
+
+    def _save_connection(self, s: Settings) -> None:
+        s.mark_of_web = self.motw.isChecked()
+        s.finder_scan_programs = self.scan_progs.isChecked()
+        s.check_download_content = self.content_chk.isChecked()
+        s.timeout = self.timeout.value()
+        s.max_retries = self.retries.value()
+        s.user_agent = self.ua.text().strip() or s.user_agent
+        s.proxy = self.proxy.text().strip()
+        s.verify_ssl = self.ssl.isChecked()
+
+    def _save_media(self, s: Settings) -> None:
+        s.media_format = self.fmt.currentData()
+        s.media_subtitles = self.subs.isChecked()
+        s.cookies_from_browser = self.cookies.currentData()
+
+    def _save_torrents(self, s: Settings) -> None:
+        s.torrent_seed_ratio = float(self.seed.value())
+        s.torrent_upload_limit_kbps = self.up_limit.value()
+        s.torrent_port = self.tport.value()
+        s.torrent_choose_files = self.tchoose.isChecked()
+
+    def _save_after(self, s: Settings) -> None:
+        s.open_finished_in = self.open_in.currentData() or "rangvo"        # (Phase 102)
+        s.pdf_open_as = self.pdf_as.currentData() or ""
+        s.tidy_names = self.tidy.isChecked()
+        s.auto_extract = self.extract.isChecked()
+        s.delete_archive_after_extract = self.delarc.isChecked()
+        s.archive_passwords = [p.strip() for p in self.pwds.toPlainText().splitlines() if p.strip()]
+        s.converter_output_dir = self.conv_dir.text().strip()
+        if not getattr(self, "_gpu_none", False):          # (nothing to use: the choice made before is kept)
+            s.use_gpu = self.gpu.isChecked()
+
+    def _save_rules(self, s: Settings) -> None:
+        self.rules.save_into(s)
+
+    def _save_scheduler(self, s: Settings) -> None:
+        s.speed_rules = [{"start": st.time().toString("HH:mm"), "end": en.time().toString("HH:mm"),
+                          "kbps": kb.value(), "days": days.currentData()}
+                         for _h, st, en, kb, days in self.rule_rows]
+        s.scheduler.enabled = self.sch_on.isChecked()
+        s.scheduler.start_time = self.sch_start.time().toString("HH:mm")
+        s.scheduler.stop_time = self.sch_stop.time().toString("HH:mm") if self.sch_stop_on.isChecked() else ""
+        s.scheduler.days = [i for i, c in enumerate(self.day_boxes) if c.isChecked()]
+        s.scheduler.after_queue_done = self.after.currentData()
+        from ..busy import program_names
+        s.busy_enabled = self.busy_on.isChecked()
+        s.busy_fullscreen = self.busy_fs.isChecked()
+        s.busy_programs = program_names(self.busy_progs.text())
+        s.busy_action = self.busy_act.currentData()
+        s.busy_kbps = self.busy_kb.value()
+
+    def _save_browser(self, s: Settings) -> None:
+        s.server_port = self.port.value()
+        s.http_api = self.http_api.isChecked()
+        s.api_enabled = self.api_on.isChecked()
+        s.api_token = self.api_tok.text()
+        s.browser_logins = self.logins.isChecked()
+
+    def _save_remote(self, s: Settings) -> None:
+        s.remote_enabled = self.r_on.isChecked()
+        s.remote_port = self.r_port.value()
+        s.remote_pin = self.r_pin.text()
+        s.lan_allow_public = self.lan_public.isChecked()
+        s.dlna_server = self.dlna_on.isChecked()
+        s.dlna_folder = self.dlna_dir.text().strip()
+        s.dlna_port = self.dlna_port.value()
+
+    def _save_library(self, s: Settings) -> None:
         s.reading_goal_min = self.goal.value()
         s.library_popular = self.lib_pop.isChecked()
         s.library_news = self.lib_news.isChecked()
@@ -878,9 +1042,14 @@ class SettingsDialog(QDialog):
         s.reader_paper = self.paper_kind.currentData()
         s.reader_book_depth = self.book_depth.isChecked()
         s.google_books_key = self.gb_key.text().strip()[:100]
-        s.clipboard_monitor = self.clip.isChecked()
-        s.clipboard_target = self.clip_target.currentData()
-        s.skin = self.skin.currentData()
+        s.add_downloads_to_library = self.lib_add.isChecked()
+        s.library_skip_small = self.lib_small.isChecked()
+        s.library_sync_folder = self.sync_dir.text().strip()
+        s.webdav_url = self.dav_url.text().strip()
+        s.webdav_user = self.dav_user.text().strip()
+        s.webdav_password = self.dav_pass.text()
+
+    def _save_player(self, s: Settings) -> None:
         s.player_hwdec = self.hwdec.isChecked()
         s.player_max_volume = self.max_vol.value()
         s.player_sub_lang = self.sub_lang.currentData()
@@ -888,74 +1057,15 @@ class SettingsDialog(QDialog):
         s.player_snapshot_dir = self.snap_dir.text().strip()
         s.player_fs_osc = self.fs_osc.isChecked()
         s.player_resume = self.resume.isChecked()
+        s.opensubtitles_key = self.os_key.text().strip()
+        s.opensubtitles_user = self.os_user.text().strip()
+        s.opensubtitles_password = self.os_pass.text()
+
+    def _save_keys(self, s: Settings) -> None:
         s.player_jump_short = self.jump_short.value()
         s.player_jump_medium = self.jump_medium.value()
         s.player_keys = self.shortcuts.overrides()
         s.app_keys = self.app_shortcuts.overrides()
-        s.opensubtitles_key = self.os_key.text().strip()
-        s.opensubtitles_user = self.os_user.text().strip()
-        s.opensubtitles_password = self.os_pass.text()
-        s.speed_rules = [{"start": st.time().toString("HH:mm"), "end": en.time().toString("HH:mm"),
-                          "kbps": kb.value(), "days": days.currentData()}
-                         for _h, st, en, kb, days in self.rule_rows]
-        s.remote_enabled = self.r_on.isChecked()
-        s.remote_port = self.r_port.value()
-        s.remote_pin = self.r_pin.text()
-        s.lan_allow_public = self.lan_public.isChecked()
-        s.dlna_server = self.dlna_on.isChecked()
-        s.dlna_folder = self.dlna_dir.text().strip()
-        s.dlna_port = self.dlna_port.value()
-        s.add_downloads_to_library = self.lib_add.isChecked()
-        s.library_skip_small = self.lib_small.isChecked()
-        s.open_finished_in = self.open_in.currentData() or "rangvo"        # (Phase 102)
-        s.pdf_open_as = self.pdf_as.currentData() or ""
-        s.tidy_names = self.tidy.isChecked()
-        s.library_sync_folder = self.sync_dir.text().strip()
-        s.webdav_url = self.dav_url.text().strip()
-        s.webdav_user = self.dav_user.text().strip()
-        s.webdav_password = self.dav_pass.text()
-        s.minimize_to_tray = self.tray.isChecked()
-        s.notify_on_complete = self.notify.isChecked()
-        s.start_minimized = self.startmin.isChecked()
-        s.remember_layout = self.remember.isChecked()
-        s.start_with_windows = self.autostart.isChecked()
-        s.screen_text_hotkey = self.screen_key.isChecked()
-        s.timeout = self.timeout.value()
-        s.max_retries = self.retries.value()
-        s.user_agent = self.ua.text().strip() or s.user_agent
-        s.proxy = self.proxy.text().strip()
-        s.verify_ssl = self.ssl.isChecked()
-        s.media_format = self.fmt.currentData()
-        s.media_subtitles = self.subs.isChecked()
-        s.cookies_from_browser = self.cookies.currentData()
-        s.auto_extract = self.extract.isChecked()
-        s.delete_archive_after_extract = self.delarc.isChecked()
-        s.archive_passwords = [p.strip() for p in self.pwds.toPlainText().splitlines() if p.strip()]
-        s.converter_output_dir = self.conv_dir.text().strip()
-        if not getattr(self, "_gpu_none", False):          # (nothing to use: the choice made before is kept)
-            s.use_gpu = self.gpu.isChecked()
-        s.scheduler.enabled = self.sch_on.isChecked()
-        s.scheduler.start_time = self.sch_start.time().toString("HH:mm")
-        s.scheduler.stop_time = self.sch_stop.time().toString("HH:mm") if self.sch_stop_on.isChecked() else ""
-        s.scheduler.days = [i for i, c in enumerate(self.day_boxes) if c.isChecked()]
-        s.scheduler.after_queue_done = self.after.currentData()
-        s.server_port = self.port.value()
-        s.http_api = self.http_api.isChecked()
-        s.api_enabled = self.api_on.isChecked()
-        s.api_token = self.api_tok.text()
-        s.browser_logins = self.logins.isChecked()
-        from ..busy import program_names
-        s.busy_enabled = self.busy_on.isChecked()
-        s.busy_fullscreen = self.busy_fs.isChecked()
-        s.busy_programs = program_names(self.busy_progs.text())
-        s.busy_action = self.busy_act.currentData()
-        s.busy_kbps = self.busy_kb.value()
-        self.rules.save_into(s)
-        s.torrent_seed_ratio = float(self.seed.value())
-        s.torrent_upload_limit_kbps = self.up_limit.value()
-        s.torrent_port = self.tport.value()
-        s.torrent_choose_files = self.tchoose.isChecked()
-        self.accept()
 
     def result_settings(self) -> Settings:
         return self.s

@@ -22,12 +22,13 @@ def _wheres(path):
 
 
 def test_each_file_type_offers_the_right_tools():
-    assert _wheres("movie.mp4") == ["player", "edit"]                 # play, edit video
-    assert _wheres("clip.mkv") == ["player", "edit"]
+    assert _wheres("movie.mp4") == ["player", "edit", "editor"]       # play, Quick edit, the Editor (Phase 140)
+    assert _wheres("clip.mkv") == ["player", "edit", "editor"]
     assert _wheres("song.mp3") == ["player", "convert", "tags"]       # play, convert audio, tags (Phase 44)
     assert _wheres("novel.epub") == ["library", "ebook"]              # read, convert format (Phase 44)
     assert _wheres("scan.pdf") == ["library", "pdf:edit", "pdf:ocr", "ebook"]  # read, PDF tools, OCR, → EPUB
-    assert _wheres("photo.jpg") == ["images", "pdf:ocr"]              # edit image, make searchable
+    # edit image, crop or edit it as a page, enhance (both new on 30 Dec 2026: the ways on were there, but nowhere offered)
+    assert _wheres("photo.jpg") == ["images", "pdf:edit", "images:enhance", "pdf:ocr"]
     assert _wheres("archive.zip") == []                              # no in-app tool – only the universal verbs
     assert _wheres("page.html") == []                               # a book ext the Library's text view won't do better
 

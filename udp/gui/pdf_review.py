@@ -28,16 +28,16 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDia
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import pdf_review as pr
-from . import spell_ui, theme
+from . import save_live, spell_ui, theme
 from .pdf_page import FileField, PdfView, Tool, open_with_password
 
 _TOOLS = [  # (key, label, icon, canvas mode, tip)
     ("select", "Select", "cursor-default-outline", "click", "Click a comment to select it – drag to move it, Del to "
                                                             "delete it"),
-    ("highlight", "Highlight", "marker", "draw", "Drag a box over the words"),
-    ("underline", "Underline", "format-underline", "draw", "Drag a box over the words"),
-    ("strikeout", "Strike-out", "format-strikethrough", "draw", "Drag a box over the words"),
-    ("squiggly", "Squiggly", "wave", "draw", "Drag a box over the words"),
+    ("highlight", "Highlight", "marker", "words", "Drag along the words"),
+    ("underline", "Underline", "format-underline", "words", "Drag along the words"),
+    ("strikeout", "Strike-out", "format-strikethrough", "words", "Drag along the words"),
+    ("squiggly", "Squiggly", "wave", "words", "Drag along the words"),
     ("note", "Note", "comment-outline", "click", "Click where the note goes"),
     ("textbox", "Text box", "format-textbox", "draw", "Drag a box, then type"),
     ("rect", "Rectangle", "rectangle-outline", "draw", "Drag a box"),
@@ -176,6 +176,8 @@ class ReviewTool(UndoSteps, Tool):
         self.view = PdfView()
         c = self.view.canvas
         c.rect_drawn.connect(self._drawn)
+        c.words_drawn.connect(self._words_drawn)
+        c.words_of = self._words_of
         c.clicked.connect(self._clicked)
         c.line_drawn.connect(self._line)
         c.stroke_drawn.connect(self._stroke)
@@ -238,7 +240,7 @@ class ReviewTool(UndoSteps, Tool):
         summ = QPushButton(theme.icon("file-document-outline"), "Summary…")
         summ.setToolTip("Summary")
         summ.clicked.connect(self._summary)
-        self.save_b = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save", objectName="primary")
+        self.save_b = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save", objectName="primary")
         self.save_b.setToolTip("Save")
         self.save_b.clicked.connect(lambda: self.save())
         save_as = QPushButton("Save as…")
@@ -348,7 +350,8 @@ class ReviewTool(UndoSteps, Tool):
             if not out:
                 return False
         try:
-            self.doc = pr.save(self.doc, self.path, out, self.password)
+            self.doc = pr.save(self.doc, self.path, out, self.password,
+                               writer=save_live.writer(self, os.path.basename(out or self.path)))
         except Exception as e:  # noqa: BLE001
             self.result.fail(f"Couldn't save: {e}")
             return False
@@ -413,20 +416,35 @@ class ReviewTool(UndoSteps, Tool):
     def _page(self):
         return self.doc[self.view.pno] if self.doc else None
 
+    def _words_of(self, a, b) -> list:
+        """The page's words between two points, in reading order."""
+        from .. import reader_core as rc
+        if not self.doc:
+            return []
+        key = (id(self.doc), self.view.pno)
+        if getattr(self, "_flow_words", (None,))[0] != key:
+            self._flow_words = (key, rc.in_reading_order(self.doc[self.view.pno].get_text("words")))
+        return rc.words_between(self._flow_words[1], (a.x, a.y), (b.x, b.y))
+
+    def _words_drawn(self, words):
+        page = self._page()
+        if page is None:
+            return
+        if not words:
+            scan = not page.get_text("words")
+            self.result.fail("This page is a picture: its words can be marked once they are read – PDF Tools → OCR." if scan else
+                             "Drag along the words you want to mark.")
+            return
+        self._remember()
+        pr.add_markup(page, None, self.mode, self._rgb(), self._who(), words=words)
+        self._changed()
+
     def _drawn(self, r):
         page = self._page()
         if page is None:
             return
         k, who, rgb = self.mode, self._who(), self._rgb()
-        if k in ("highlight", "underline", "strikeout", "squiggly"):
-            self._remember()
-            if pr.add_markup(page, r, k, rgb, who) is None:
-                self._undo_list.pop()
-                self.result.fail("There are no words there to mark – a scanned page needs OCR first "
-                                 "(PDF Tools → OCR), or draw a rectangle instead.")
-                return
-            self._changed()
-        elif k == "textbox":
+        if k == "textbox":
             text, ok = spell_ui.ask_text(self, "Text box", "The text:")
             if ok and text.strip():
                 self._remember()
@@ -897,7 +915,7 @@ class FillSignTool(UndoSteps, Tool):
         self.flatten = QCheckBox("Write it into the page")
         self.flatten.setChecked(True)
         self.flatten.setToolTip("Write it into the page")
-        self.save_b = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save signed copy",
+        self.save_b = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save signed copy",
                                   objectName="primary")
         self.save_b.clicked.connect(self.save)
         right = QVBoxLayout()
@@ -1154,7 +1172,7 @@ class DocInfoTool(UndoSteps, Tool):
         self.tabs.addTab(self._layers_tab(), "Layers")
         self.tabs.addTab(self._props_tab(), "Details")
         self.tabs.setTabToolTip(4, "The document's properties – title, author, how it opens – and what is inside")
-        self.save_b = QPushButton(theme.icon("content-save-outline", "#ffffff"), "Save", objectName="primary")
+        self.save_b = QPushButton(theme.icon("content-save-outline", "ON_ACCENT"), "Save", objectName="primary")
         self.save_b.setToolTip("Save into the same file")
         self.save_b.clicked.connect(lambda: self.save())
         save_as = QPushButton("Save as…")
@@ -1365,7 +1383,8 @@ class DocInfoTool(UndoSteps, Tool):
         try:
             self._apply_props()
             pr.set_bookmarks(self.doc, self.toc)
-            self.doc = pr.save(self.doc, self.path, out, self.password)
+            self.doc = pr.save(self.doc, self.path, out, self.password,
+                               writer=save_live.writer(self, os.path.basename(out or self.path)))
         except Exception as e:  # noqa: BLE001
             self.result.fail(f"Couldn't save: {e}")
             return False

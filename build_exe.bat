@@ -11,6 +11,30 @@ set "VPY=.venv\Scripts\python.exe"
 rem 7 Dec 2026: the program is Rangvo.exe in dist\Rangvo (until then UniversalDownloaderPro) - the app moves
 rem its own "start with Windows", torrent and browser links to the new name the first time it starts
 set "NAME=Rangvo"
+rem 9 Dec 2026: the name of the release on GitHub - the zip to attach is dist\Rangvo-%RELEASE%-windows.zip
+rem 31 Dec 2026: taken from RELEASE in udp\__init__.py ("0.9.1 Preview" - 0.9.1-preview), so the two always agree
+set "RELEASE="
+for /f "delims=" %%v in ('%VPY% scripts\release_name.py') do set "RELEASE=%%v"
+if not defined RELEASE goto :fail
+rem 9 Dec 2026: a public build leaves out udp\finder_personal.py (the owner's personal-use web sources - DuckDuckGo,
+rem open folders, SourceForge) and the ddgs / primp packages only it uses; Find Files then works with the free, legal
+rem sources only, exactly like the GitHub copy. "build_exe.bat personal" builds the owner's own copy with them.
+rem 31 Dec 2026: and the modules named in private_modules.txt, if there is such a file (pages that stay private).
+rem 10 Dec 2026 (Phase 113): it also leaves out udp\photo_private.py (CodeFormer faces - non-commercial licence).
+set "PERSONAL=--exclude-module udp.finder_personal --exclude-module udp.photo_private --exclude-module ddgs --exclude-module primp"
+set "KIND=public build (no personal-use sources)"
+if /i "%~1"=="personal" (
+    set "PERSONAL=--collect-all ddgs --collect-all primp"
+    set "KIND=PERSONAL build - do not share this one"
+)
+if exist private_modules.txt (
+    if /i "%~1"=="personal" (
+        for /f "eol=# usebackq" %%m in ("private_modules.txt") do call set "PERSONAL=%%PERSONAL%% --hidden-import %%m"
+    ) else (
+        for /f "eol=# usebackq" %%m in ("private_modules.txt") do call set "PERSONAL=%%PERSONAL%% --exclude-module %%m"
+    )
+)
+echo Rangvo build: %KIND%
 echo Installing build tools...
 rem Phase 26: the tested versions from constraints.txt (no silent upgrades between builds); only yt-dlp and
 rem gallery-dl are brought up to date, because the sites they read change every few weeks
@@ -42,6 +66,7 @@ rem --noupx: UPX-packed programs are often flagged by antivirus programs (Phase 
   --collect-all qtawesome ^
   --collect-all imageio_ffmpeg ^
   --collect-all yt_dlp ^
+  --collect-all yt_dlp_ejs ^
   --collect-all py7zr ^
   --collect-all libtorrent ^
   --collect-all pymupdf ^
@@ -66,7 +91,7 @@ rem --noupx: UPX-packed programs are often flagged by antivirus programs (Phase 
   --collect-all kokoro_onnx ^
   --collect-all espeakng_loader ^
   --collect-all phonemizer ^
-  --collect-all ddgs --collect-all primp ^
+  %PERSONAL% ^
   --hidden-import openpyxl ^
   --hidden-import mpv ^
   --hidden-import qrcode ^
@@ -91,7 +116,10 @@ copy /Y LICENSE "dist\%NAME%\LICENSE.txt" >nul
 %VPY% scripts\collect_licenses.py "dist\%NAME%\licenses"
 if errorlevel 1 echo [!] The licence notices could not be collected - do not share this build before fixing it.
 %VPY% scripts\make_source_zip.py "dist\%NAME%\source"
-if errorlevel 1 echo [!] The source package could not be made - do not share this build before fixing it.
+if errorlevel 1 (
+    echo [!] The source package could not be made - do not share this build before fixing it.
+    set "NOSHARE=1"
+)
 
 xcopy /E /I /Y /Q browser_extension "dist\%NAME%\browser_extension" >nul
 copy /Y udp.bat "dist\%NAME%\udp.bat" >nul
@@ -123,12 +151,21 @@ if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86
 if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
 if defined ISCC (
     echo Building the installer...
-    "%ISCC%" /Q installer\%NAME%.iss
+    "%ISCC%" /Q installer\UniversalDownloaderPro.iss
     if errorlevel 1 echo [i] The installer could not be built - the program folder in dist\ still works.
     if defined RANGVO_SIGN_PFX if defined SIGNTOOL for %%f in (dist\Rangvo-Setup-*.exe) do "%SIGNTOOL%" sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "%RANGVO_SIGN_PFX%" /p "%RANGVO_SIGN_PASS%" "%%f"
     %VPY% scripts\make_winget_manifest.py
 ) else (
     echo [i] No installer built: install the free Inno Setup 6 to get dist\Rangvo-Setup-^<version^>.exe
+)
+
+rem 9 Dec 2026: the zip to attach to the GitHub release (the whole dist\Rangvo folder - Rangvo.exe alone does not run).
+rem Only for a public build whose source package was made.
+if exist "dist\%NAME%-%RELEASE%-windows.zip" del /q "dist\%NAME%-%RELEASE%-windows.zip"
+if /i not "%~1"=="personal" if not defined NOSHARE (
+    echo Making the release zip, this takes a few minutes...
+    %VPY% scripts\make_release_zip.py "dist\%NAME%" "dist\%NAME%-%RELEASE%-windows.zip"
+    if errorlevel 1 echo [!] The release zip could not be made.
 )
 
 echo Creating desktop shortcut...
@@ -138,7 +175,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$s.WorkingDirectory='%~dp0dist\%NAME%';$s.Save()"
 
 echo.
-echo Done:  dist\%NAME%\%NAME%.exe
+echo Done:  dist\%NAME%\%NAME%.exe   (%KIND%)
+if exist "dist\%NAME%-%RELEASE%-windows.zip" echo Release zip:  dist\%NAME%-%RELEASE%-windows.zip
 echo A shortcut was placed on your desktop. You can copy the whole
 echo dist\%NAME% folder anywhere (e.g. C:\Program Files).
 pause

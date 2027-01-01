@@ -46,7 +46,8 @@ def test_every_icon_the_app_asks_for_is_drawn(app):  # noqa: F811
     assert theme.lucide_name("star") == ""                            # (kept filled)
     names = set()
     for p in (ROOT / "udp").rglob("*.py"):
-        names |= set(re.findall(r"""theme\.icon\(\s*["']([a-z0-9-]+)["']""", p.read_text(encoding="utf-8")))
+        names |= set(re.findall(r"""theme\.icon\(\s*["']([a-z0-9-]+)["']\s*[,)]""", p.read_text(encoding="utf-8")))
+    names |= {"chevron-down", "chevron-right"}          # (Phase 142: "chevron-" + arrow, download_rows.py, is made of two parts)
     assert len(names) > 150
     luc = sum(1 for n in names if theme.lucide_name(n))
     assert luc / len(names) > 0.85, luc

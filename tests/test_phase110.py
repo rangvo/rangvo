@@ -391,7 +391,7 @@ def test_export_notes_from_the_annotate_menu(app, reader, tmp_path, monkeypatch)
     texts = [a.text() for a in r.tool_b.menu().actions()]
     assert any("Export notes" in t for t in texts)
     shown = []
-    monkeypatch.setattr(lp.QMessageBox, "information", lambda *a, **k: shown.append(a[2]))
+    monkeypatch.setattr(lp, "_tell", lambda _w, text: shown.append(text))    # (since 30 Dec 2026 it stands in the window's bottom line)
     r._export_notes()                                                       # nothing marked yet: it says so
     assert shown and "Nothing is highlighted" in shown[-1] and not hasattr(r, "notes_exported")
     rc.add_markup_words(r.doc, 0, rc.page_words(r.doc, 0)[:3], "highlight")

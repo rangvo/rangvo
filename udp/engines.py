@@ -2,7 +2,8 @@
 (Automatic / Tell me / Only when I ask) and rolled back when a new version misbehaves.
 
 Engines (ENGINES):
-* **FFmpeg** and the **mpv player engine** – downloaded programs. Only *tested* builds are installed (the catalogue
+* **FFmpeg**, the **mpv player engine** and (Phase 126) **Deno** – yt-dlp's JavaScript runtime for YouTube –
+  downloaded programs. Only *tested* builds are installed (the catalogue
   `BUILDS`: the address and the SHA-256 of each build – the Phase 26 rule: nothing unchecked is ever run). Each
   version lives in its own folder, `engines/<engine>/<version>/`, and `engines/<engine>/state.json` says which one is
   in use ("current") and which one was in use before ("previous" – what Roll back returns to). A copy that setup.bat
@@ -87,10 +88,12 @@ def _exe(name: str) -> str:
 
 
 ENGINES: dict[str, EngineInfo] = {e.id: e for e in (
-    EngineInfo("ffmpeg", "FFmpeg", "converting, merging video and sound, the editor's export, the recorder",
+    EngineInfo("ffmpeg", "FFmpeg", "converting, merging video and sound, the editor's export, recordings",
                "download", 100, _exe("ffmpeg")),
     EngineInfo("mpv", "Player engine (mpv)", "the Player: equalizer, styled subtitles, DVD, filters",
                "download", 30, "libmpv-2.dll"),
+    EngineInfo("deno", "JavaScript runtime (Deno)", "YouTube – yt-dlp solves YouTube's player challenges with it",
+               "download", 45, _exe("deno")),                                  # Phase 126
     EngineInfo("ytdlp", "yt-dlp", "video sites – update it when a site stops working", "python", 3),
     EngineInfo("gallerydl", "gallery-dl", "photo galleries", "python", 1),
     EngineInfo("ocr", "OCR languages", "reading text in scans (Tesseract languages; English first)", "data", 4),
@@ -102,6 +105,8 @@ ENGINES: dict[str, EngineInfo] = {e.id: e for e in (
                "person reading (Kokoro; English and Hindi)", "data", 354),
     EngineInfo("fill", "Better fill (LaMa)", "Erase area on scans – paper, lines and photos continue through the "
                "area (OpenCV Zoo's LaMa, on the processor)", "data", 93),        # Phase 104
+    EngineInfo("photo", "Photo enhancer models", "Images → Enhance – detail and noise (Real-ESRGAN), faces "
+               "(GFPGAN), face finder, old-photo damage finder; on the processor", "data", 586),   # Phase 113
 )}
 
 # The tested builds (oldest first; the last one is the newest). To move to a newer build: test it, then add a line
@@ -117,6 +122,11 @@ BUILDS: dict[str, list[Build]] = {
                   "mpv-dev-x86_64-20260921-git-e76a35ec95.7z",
                   "361392d64a231830ac79d1c0f91ddb68c6a709accd282b2c87b13889d382fdec", "7z",
                   (("libmpv-2.dll", "libmpv-2.dll"),))],
+    # Phase 126: Deno (MIT) – the official Windows build; SHA-256 = the release's own deno-…-msvc.zip.sha256sum
+    "deno": [Build("2.9.9",
+                   "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip",
+                   "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade", "zip",
+                   (("deno.exe", "deno.exe"),))],
 }
 # what a copy in bin\ (made by setup.bat, which installs only the tested build since Phase 26) is a version of
 LEGACY_VERSION = {"mpv": "20260921"}
@@ -210,8 +220,25 @@ def _shown(eid: str, v: str) -> str:
     return v
 
 
+_WINDOWS = sys.platform == "win32"
+
+
+def _is_program(path) -> bool:
+    """A real Windows program file (it says so itself: "MZ" … "PE"). Phase 132: Windows answers the start of a damaged
+    or half-copied .exe with a message box, and Rangvo waited until somebody clicked it away."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            if len(head) < 64 or head[:2] != b"MZ":
+                return False
+            f.seek(int.from_bytes(head[60:64], "little"))
+            return f.read(4) == b"PE\0\0"
+    except (OSError, ValueError):
+        return False
+
+
 def _ffmpeg_version_of(path) -> str:
-    if not path:
+    if not path or (_WINDOWS and not _is_program(path)):
         return ""
     import subprocess
     try:
@@ -383,6 +410,9 @@ def remove(engine: str) -> tuple[int, list[str]]:
     elif engine == "fill":
         from . import scan_fill
         targets.append(Path(scan_fill.model_path()))
+    elif engine == "photo":                                  # (only the app's own store – never models\photo)
+        from . import photo_models
+        targets += [photo_models.store() / n for n in photo_models.FILES]
     else:
         raise EngineError(f"{info.name} is a part of the app's Python packages – it isn't removed on its own.")
     freed, problems = 0, []
@@ -444,6 +474,15 @@ def fetch_other(engine: str, progress=None) -> str:
             raise EngineError("The better fill needs the onnxruntime package – run setup.bat once.")
         scan_fill.download(progress=progress)
         return "The better fill is ready."
+    if engine == "photo":
+        from . import photo_models
+        if not photo_models.have_runtime():
+            raise EngineError("The photo enhancer needs the onnxruntime and opencv packages – run setup.bat once.")
+        try:
+            photo_models.download(photo_models.BASE + photo_models.OLD, progress=progress)
+        except photo_models.ModelError as e:
+            raise EngineError(str(e)) from e
+        return "The photo enhancer is ready."
     raise EngineError(f"{ENGINES[engine].name} comes as a Python package – it is fetched with its pack.")
 
 
@@ -582,6 +621,8 @@ def status(eid: str, online: dict | None = None) -> EngineState:
         es.newest = nb.version if nb else ""
         shown_cur = _shown(eid, cur) if cur else ""
         es.can_update = bool(nb) and (not cur or (shown_cur != nb.version and not shown_cur.startswith(nb.version)))
+        if es.can_update and shown_cur[:1].isdigit() and nb.version[:1].isdigit():
+            es.can_update = _newer(nb.version, shown_cur)      # (31 Dec 2026: FFmpeg 9.0.2 was there, "Newer versions: FFmpeg 8.0.1" was said)
         st = state(eid)
         prev = st.get("previous", "")
         es.can_roll_back = bool(prev) and _has(eid, prev) and prev != cur
@@ -606,6 +647,9 @@ def status(eid: str, online: dict | None = None) -> EngineState:
             es.can_roll_back = (bool(prev) and prev != es.version) or (
                 getattr(sys, "frozen", False) and st.get("current") not in ("", "built-in"))
             es.previous = prev if es.can_roll_back else ""
+            if eid == "ytdlp":                         # (Phase 134: a newer build used only for sites that changed)
+                from . import heal
+                es.note = heal.note()
     elif eid == "ocr":
         from . import ocr, paths
         langs = sorted(ocr.installed_languages()) if (paths.data_dir() / "tessdata").exists() else []
@@ -637,6 +681,16 @@ def status(eid: str, online: dict | None = None) -> EngineState:
         p = Path(scan_fill.model_path())
         es.where, es.size = str(p), (p.stat().st_size if p.exists() else 0)
         es.note = "" if scan_fill.have_runtime() else "needs the onnxruntime package (setup.bat)"
+    elif eid == "photo":
+        from . import photo_models
+        es.present = photo_models.have_base()
+        es.version = photo_models.VERSION if es.present else ""
+        es.where = photo_models.where()
+        es.size = sum((photo_models.find(n).stat().st_size for n in photo_models.FILES if photo_models.find(n)), 0)
+        miss = photo_models.missing()
+        es.note = ("needs the onnxruntime package (setup.bat)" if not photo_models.have_runtime()
+                   else "old-photo repair model missing" if es.present and miss
+                   else "" if es.present or photo_models.PUBLISHED else "not published for download yet")
     return es
 
 
@@ -683,6 +737,9 @@ def present(eid: str) -> bool:
     if eid == "fill":
         from . import scan_fill
         return scan_fill.have_model()
+    if eid == "photo":
+        from . import photo_models
+        return photo_models.have_base()
     return False
 
 

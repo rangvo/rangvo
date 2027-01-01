@@ -36,6 +36,7 @@ SAMPLES = [
     ("[WinError 3] The system cannot find the path specified: 'E:\\\\Videos'", {}, "path_too_long"),
     ("MemoryError", {}, "out_of_memory"),
     ("std::bad_alloc", {}, "out_of_memory"),
+    ("Unable to allocate 148. MiB for an array with shape (3600, 5400) and data type float64", {}, "out_of_memory"),
     ("FFmpeg not found – run setup.bat again", {}, "ffmpeg_missing"),
     ("Word, Excel and PowerPoint files need Microsoft Office or the free LibreOffice (libreoffice.org)", {},
      "office_missing"),

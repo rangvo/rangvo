@@ -24,6 +24,17 @@ ASK_TIMEOUT = 4.0
 PAGE_TIMEOUT = 45.0      # Phase 104: the browser opens and reads a whole page
 
 
+def _let_come_to_front() -> None:
+    """Windows lets another program's window come forward only when the one in front allows it."""
+    import sys
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        except (AttributeError, OSError):
+            log.debug("ignored error", exc_info=True)
+
+
 class BrowserLinks:
     def __init__(self):
         self._links: list[dict] = []          # {"conn", "lock", "browser"}
@@ -94,6 +105,34 @@ class BrowserLinks:
                         "url": str(a.get("url") or url)[:8000], "title": str(a.get("title") or "")[:300],
                         "cookies": str(a.get("cookies") or "")[:20000]}
         return None
+
+    # ---------------------------------------------------------------- "Take exactly this" (Phase 142)
+    def pick(self, url: str = "", token: str = "") -> str:
+        """The page comes to the front in the browser, ready to point at one file or video. `url` "": the tab the person
+        looked at last. `token` comes back with what he takes. "" when it worked, else what to do, in plain words."""
+        if not self._links:
+            return "No browser with the Rangvo extension is open. Open your browser and try again."
+        _let_come_to_front()
+        got = self.ask({"cmd": "pick", "url": url, "token": token}, first_only=True)
+        if any(a.get("ok") for a in got):
+            return ""
+        if any(a.get("error") == "no page" for a in got):
+            return "Paste the page's address first, or open the page in your browser."
+        return ("Your browser's Rangvo extension is an older one. Reload it once on the browser's extensions page "
+                "(version 1.8 is needed), then try again.")
+
+    # ---------------------------------------------------------------- streams (Phase 134)
+    def streams_for(self, url: str) -> list[dict]:
+        """The video streams the browser's player loaded on this page, if it is open in a tab right now."""
+        if not url.lower().startswith(("http://", "https://")) or not self._links:
+            return []
+        from . import streams
+        for a in self.ask({"cmd": "streams", "url": url}):
+            ua = str(a.get("user_agent") or "")
+            got = streams.clean([{**s, "user_agent": ua} for s in a.get("streams") or [] if isinstance(s, dict)])
+            if got:
+                return got
+        return []
 
     # ---------------------------------------------------------------- cookies
     @staticmethod

@@ -81,6 +81,7 @@ The data folder: Settings → Updates & health → *Where the space goes* (doubl
 | Downloads, the link grabber, torrents | the sites and peers *you* add | that is the download |
 | Video and gallery sites | through yt-dlp / gallery-dl, to the site you pasted | to find the file |
 | Free books, papers and media (Finder) | open libraries: Internet Archive, Project Gutenberg, Standard Ebooks, Open Library, arXiv, OpenAlex, Europe PMC, OAPEN, Openverse, Wikimedia, Wikisource (and its WS Export service), LibriVox, NASA … | to search them when you search |
+| **Rangvo itself** (only when you press *Check for a new Rangvo*) | GitHub (`api.github.com`, `github.com`, `*.githubusercontent.com`) | the list of releases, and – when you press *Update* – the files that are new. Nothing about you or your PC is sent beyond what every download shows (your internet address, "Rangvo" and its version) |
 | Engine and pack updates | PyPI (`pypi.org`) and GitHub release pages | to see whether yt-dlp, gallery-dl and the engines have a new version, and to download it when you agree – or automatically, as set in Settings → Features & engines |
 | The player engine, 7-Zip helper | GitHub (mpv builds), 7-zip.org | the first time the player needs them |
 | Fonts for PDF editing | the Google Fonts collection on GitHub | when an edited PDF uses a free font you don't have |

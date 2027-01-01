@@ -206,18 +206,19 @@ class FeaturesPage(QWidget):
 
     # ------------------------------------------------------------ states
     def refresh_states(self):
-        """The packs' and engines' states, and the disk use (off the window thread: it looks at files)."""
+        """The packs' and engines' states, then the disk use (off the window thread: it looks at files). Phase 132: the
+        states don't wait for the disk use any more – adding up tens of thousands of files takes long on a slow disk,
+        and until then every state was empty."""
         def work():
             st = {pid: packs.missing(pid) for pid in packs.ALL}
             es = {eid: engines.status(eid, self._online or None) for eid in engines.ENGINES} \
                 if self.engines_tree is not None else {}
-            disk = packs.disk_use(self.s) if self.disk is not None else []
-            return st, es, disk
+            return st, es
 
         def done(r):
             if not _alive(self.tree):
                 return
-            st, es, disk = r
+            st, es = r
             self._missing = st
             self._estates = es
             for pid, m in st.items():
@@ -234,9 +235,17 @@ class FeaturesPage(QWidget):
                 it.setToolTip(2, text)
                 it.setIcon(2, theme.icon(icon))
             self._fill_engines()
-            self._fill_disk(disk)
+            if self.disk is not None:
+                if not self.disk.topLevelItemCount():          # (what will be listed, the sizes follow)
+                    self._fill_disk(packs.disk_names())
+                run_in_thread(lambda: packs.disk_use(self.s), lambda rows: _alive(self.disk) and self._fill_disk(rows),
+                              failed)
 
-        run_in_thread(work, done, lambda msg: _alive(self.msg) and self.msg.setText(f"Couldn't check: {msg}"))
+        def failed(msg):
+            if _alive(self.msg):
+                self.msg.setText(f"Couldn't check: {msg}")
+
+        run_in_thread(work, done, failed)
 
     def _fill_engines(self):
         if self.engines_tree is None or not hasattr(self, "_estates"):
@@ -269,11 +278,13 @@ class FeaturesPage(QWidget):
         from ..health import human
         self.disk.clear()
         total = 0
+        known = all(size is not None for _w, _k, size in rows)
         for what, kind, size in rows:
-            it = QTreeWidgetItem(self.disk, [what, "Pack" if kind == "pack" else "Engine", human(size)])
+            it = QTreeWidgetItem(self.disk, [what, "Pack" if kind == "pack" else "Engine",
+                                             "…" if size is None else human(size)])
             it.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
-            total += size
-        t = QTreeWidgetItem(self.disk, ["Total", "", human(total)])
+            total += size or 0
+        t = QTreeWidgetItem(self.disk, ["Total", "", human(total) if known else "…"])
         f = t.font(0)
         f.setBold(True)
         for c in (0, 2):

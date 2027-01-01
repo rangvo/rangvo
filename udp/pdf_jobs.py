@@ -21,6 +21,7 @@ import time
 JOBS = {
     "merge": "udp.pdf_tools:merge", "split": "udp.pdf_tools:split", "compress": "udp.pdf_tools:compress",
     "protect": "udp.pdf_tools:protect", "unprotect": "udp.pdf_tools:unprotect", "redact": "udp.pdf_tools:redact",
+    "redact_find": "udp.pdf_tools:find_everywhere",   # 30 Dec 2026: scanned pages are read first
     "compare": "udp.pdf_tools:compare", "compare_report": "udp.pdf_tools:compare_report",
     "extract_pages": "udp.pdf_tools:extract_pages",
     "pdf_to_docx": "udp.pdf_convert:pdf_to_docx", "pdf_to_xlsx": "udp.pdf_convert:pdf_to_xlsx",
@@ -28,10 +29,16 @@ JOBS = {
     "pdf_to_text": "udp.pdf_convert:pdf_to_text", "images_to_pdf": "udp.pdf_convert:images_to_pdf",
     "web_to_pdf": "udp.pdf_convert:web_to_pdf", "office_to_pdf": "udp.pdf_convert:office_to_pdf",
     "any_to_pdf": "udp.pdf_jobs:any_to_pdf_protected",
-    "ocr_pdf": "udp.ocr:ocr_pdf", "ocr_to_docx": "udp.ocr:ocr_to_docx", "ocr_text": "udp.pdf_jobs:ocr_text_file",
+    "ocr_pdf": "udp.ocr:ocr_pdf", "ocr_to_docx": "udp.ocr:ocr_to_docx",
+    "scan_to_docx": "udp.pdf_convert:scan_to_docx",   # Phase 133: … that keeps a decorated page's look
+    "ocr_text": "udp.pdf_jobs:ocr_text_file",
     "selftest": "udp.pdf_jobs:selftest_job",
     "hw_read": "udp.handwriting:read", "hw_write": "udp.handwriting:write",
     "scan_read": "udp.scan_edit:recognise",
+    "picture_read": "udp.pic_table:read_in_place",    # Phase 143: … of one picture (a screenshot's table: its lines left out)
+    "picture_table": "udp.pic_table:read",            # Phase 143: a picture's table, cell by cell
+    "scan_part": "udp.scan_edit:read_part",           # Phase 129: a part of a scanned page, next to the others
+    "scan_curves": "udp.scan_edit:read_curves",       # Phase 133A: the texts on stamps, seals and ribbons, beside it
     "first_page": "udp.thumbs:first_page",            # Phase 31: the front page of a file found online
     "upright": "udp.docscan:upright_job",             # Phase 33: which way up a scanned page is (reads it)
     "ebook_convert": "udp.ebook_convert:convert",     # Phase 44: e-book format converter
@@ -45,17 +52,21 @@ JOBS = {
     "engine_install": "udp.engines:install_job", "transcribe": "udp.vsmart:transcribe_job",
     # Phase 79: page tools and standards
     "crop_pages": "udp.pdf_pages:crop_pages", "uncrop_pages": "udp.pdf_pages:uncrop_pages",
-    "resize_pages": "udp.pdf_pages:resize_pages", "page_labels": "udp.pdf_pages:set_page_labels",
+    "crop_open": "udp.page_crop:crop_file", "resize_pages": "udp.pdf_pages:resize_pages", "page_labels": "udp.pdf_pages:set_page_labels",
     "headers_footers": "udp.pdf_pages:headers_footers", "bates_files": "udp.pdf_pages:bates_files",
     "image_watermark": "udp.pdf_pages:image_watermark", "background": "udp.pdf_pages:background",
     "space_report": "udp.pdf_pages:space_report", "pdf_to_html": "udp.pdf_pages:pdf_to_html",
     "pdf_to_rtf": "udp.pdf_pages:pdf_to_rtf", "make_pdfa": "udp.pdf_pages:make_pdfa",
     "pdfa_check": "udp.pdf_pages:pdfa_check", "a11y_check": "udp.pdf_pages:a11y_check",
     "a11y_fix": "udp.pdf_pages:a11y_fix", "web_capture": "udp.pdf_pages:web_capture",
+    "photo_enhance": "udp.photo_enhance:job",         # Phase 113: the photo enhancer's AI (once per photo)
+    "print_pages": "udp.print_render:job",            # Phase 131: the pages' pictures while the printer is fed
+    "save_pdf": "udp.pdf_jobs:save_copy",             # Phase 131: a big PDF written away from the window
+    "as_pdf": "udp.pdf_tools:as_pdf",                 # Phase 140: an e-book, a picture … made a PDF for the editor
 }
-WITH_PROGRESS = {"merge", "ocr_pdf", "ocr_to_docx", "hw_read", "scan_read", "ebook_convert", "batch_one",
+WITH_PROGRESS = {"merge", "crop_open", "ocr_pdf", "ocr_to_docx", "hw_read", "scan_read", "ebook_convert", "batch_one",
                  "fill_table", "engine_install", "transcribe", "bates_files", "web_capture",
-                 "pdf_to_docx", "ocr_text", "sequence_one"}                # (Phase 101: page by page)
+                 "pdf_to_docx", "scan_to_docx", "ocr_text", "sequence_one", "photo_enhance", "redact_find"}   # (Phase 101: page by page)
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -98,6 +109,25 @@ def _dec(o):
     if isinstance(o, list):
         return [_dec(v) for v in o]
     return o
+
+
+def save_copy(source: str, out: str, subset: bool = False, garbage: int = 3) -> str:
+    """Phase 131: `source` (a copy of the PDF as it is now; removed once read) written to `out`, the way the app saves
+    (duplicates kept once; subset: only the letters used of fonts that edits added)."""
+    import pymupdf as fitz
+
+    from .pdf_tools import save
+    with open(source, "rb") as f:
+        data = f.read()
+    os.remove(source)
+    doc = fitz.open("pdf", data)
+    if subset:
+        try:
+            doc.subset_fonts()
+        except Exception:  # noqa: BLE001 – (an odd font: saved with the whole font)
+            doc = fitz.open("pdf", data)
+    save(doc, out, garbage=garbage, deflate=True)
+    return out
 
 
 # ------------------------------------------------------------------ parent side
@@ -193,6 +223,52 @@ def run(job: str, progress=None, stop=None, timeout: float | None = None, memory
         return _dec(res["ok"])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Started:
+    """Phase 129: a job started without waiting – the parts of one page read at the same time. `result()` waits for it;
+    `drop()` ends it. Used inside a helper process: stopping that one stops these too (`_KillTree`)."""
+
+    def __init__(self, job: str, **kwargs):
+        from .tools import app_root, popen
+        self.tmp = tempfile.mkdtemp(prefix="udp_job_")
+        self.proc = None
+        try:
+            spec = os.path.join(self.tmp, "job.json")
+            with open(spec, "w", encoding="utf-8") as f:
+                json.dump({"job": job, "kwargs": _enc(kwargs), "progress": "", "result": ""}, f)
+            env = dict(os.environ)
+            root = str(app_root())
+            env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+            env.pop(_KEY_ENV, None)
+            self.proc = popen(helper_command(spec), cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        except BaseException:
+            self.drop()
+            raise
+
+    def result(self, stop=None, timeout: float = 120.0):
+        end = time.monotonic() + timeout
+        try:
+            while self.proc.poll() is None:
+                if stop is not None and stop.is_set():
+                    raise InterruptedError("Stopped")
+                if time.monotonic() > end:
+                    raise JobError("a part of the page took too long")
+                time.sleep(0.02)
+            with open(os.path.join(self.tmp, "result.json"), encoding="utf-8") as f:
+                res = json.load(f)
+            if "error" in res:
+                raise JobError(res["error"])
+            return _dec(res["ok"])
+        finally:
+            self.drop()
+
+    def drop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
 
 # ------------------------------------------------------------------ child side

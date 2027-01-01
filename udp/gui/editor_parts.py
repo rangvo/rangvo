@@ -16,10 +16,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy,
-                               QStackedWidget, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractSpinBox, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy,
+                               QSlider, QStackedWidget, QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget)
 
 from . import theme
 
@@ -82,7 +82,7 @@ def clip_kinds(p, c) -> list[str]:
     fx = c.fixes or {}
     tr = p.track(c.track)
     m = p.media.get(c.media)
-    if fx.get("colour") or c.grade:
+    if fx.get("colour") or c.grade or (tr is not None and tr.kind == "video" and p.grade_of(c)):
         out.append("colour")
     if fx.get("steady") or fx.get("handheld"):
         out.append("steady")
@@ -232,7 +232,7 @@ class Section(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
-        line = QFrame(objectName="sectionLine")
+        self.line = line = QFrame(objectName="sectionLine")
         line.setFixedHeight(1)
         lay.addLayout(hl)
         lay.addWidget(body)
@@ -247,6 +247,12 @@ class Section(QWidget):
 
     def is_open(self) -> bool:
         return self.head.isChecked()
+
+    def bare(self, on: bool) -> None:
+        """Without its heading, always open (a tab above names it) – or a heading that folds again."""
+        for w in (self.head, self.chev, self.line):
+            w.setVisible(not on)
+        self.body.setVisible(on or self.is_open())
 
     def restore(self):
         """Its body back under the heading (a workspace had borrowed it)."""
@@ -523,6 +529,83 @@ class OnThisClip(QFrame):
 
 
 # ---------------------------------------------------------------- the clips in a strip (the Colour workspace)
+class MidSlider(QSlider):
+    """A slider whose line is filled from where it starts (0 in the middle) to where it stands – how much was changed, and
+    to which side, is seen at once."""
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Horizontal, parent)
+        self.start = 0
+
+    def paintEvent(self, _e):
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        st = self.style()
+
+        def at(v: int) -> float:
+            opt.sliderPosition = v
+            return st.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self).center().x() + 0.5
+
+        a, b = at(self.start), at(self.sliderPosition())           # (`opt` is left at the real place)
+        q = QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        q.setPen(Qt.NoPen)
+        y = self.height() / 2 - 2
+        q.setBrush(QColor(theme.BORDER))
+        q.drawRoundedRect(QRectF(2, y, self.width() - 4, 4), 2, 2)
+        q.setBrush(QColor(theme.ACCENT if self.isEnabled() else theme.MUTED))
+        q.drawRoundedRect(QRectF(min(a, b), y, abs(b - a), 4), 2, 2)
+        opt.subControls = QStyle.SC_SliderHandle
+        st.drawComplexControl(QStyle.CC_Slider, opt, q, self)
+        q.end()
+
+
+class SlideRow(QWidget):
+    """A number as a slider: its name, the slider, the number itself (type it). Double-click the name or the slider: back
+    to how it was (30 Dec 2026 – there were only number fields). The mouse wheel scrolls the panel, it changes nothing."""
+
+    def __init__(self, label: str, spin, start: float, parent=None):
+        super().__init__(parent)
+        self.spin, self.start = spin, start
+        self.k = 100 if spin.decimals() else 1
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        self.name = QLabel(label)
+        self.name.setMinimumWidth(78)
+        self.slider = MidSlider()
+        self.slider.start = round(start * self.k)
+        self.slider.setRange(round(spin.minimum() * self.k), round(spin.maximum() * self.k))
+        self.slider.setPageStep(round(spin.singleStep() * self.k))
+        self.slider.setSingleStep(self.slider.pageStep())
+        self.slider.setMinimumWidth(60)
+        self.slider.setToolTip(label)
+        spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        spin.setObjectName("slideNumber")
+        spin.setFixedSize(58, 26)
+        for w, stretch in ((self.name, 0), (self.slider, 1), (spin, 0)):
+            lay.addWidget(w, stretch)
+            w.installEventFilter(self)
+        self.show_value()
+        self.slider.valueChanged.connect(lambda v: spin.setValue(v / self.k))
+        spin.valueChanged.connect(lambda _v: self.show_value())
+
+    def show_value(self) -> None:
+        self.slider.blockSignals(True)
+        self.slider.setValue(round(self.spin.value() * self.k))
+        self.slider.blockSignals(False)
+
+    def eventFilter(self, w, e):
+        if e.type() == QEvent.Wheel and not (w is self.spin and w.hasFocus()):
+            e.ignore()
+            return True
+        if e.type() == QEvent.MouseButtonDblClick and w is not self.spin:
+            self.spin.setValue(self.start)
+            return True
+        return super().eventFilter(w, e)
+
+
 class ClipStrip(QWidget):
     """The picture clips of the timeline as a row of pictures – a click picks one (the Colour workspace)."""
 
@@ -544,7 +627,9 @@ class ClipStrip(QWidget):
         clips = sorted([c for c in p.clips if p.track(c.track).kind == "video" and not p.media_of(c).generated],
                        key=lambda c: (c.start, c.track))
         sel = set(self.ed.timeline.selected)
-        key = [(c.id, c.id in sel, "colour" in clip_kinds(p, c)) for c in clips]
+        ids = self.ed._grade_ids() if getattr(self.ed, "colour_scope", "clip") == "group" else []
+        group = set(p.colour_group(ids[0])) if ids else set()      # (a tick: this clip is in the group)
+        key = [(c.id, c.id in sel, "colour" in clip_kinds(p, c), c.id in group) for c in clips]
         if key == self._ids:
             return
         self._ids = key
@@ -566,6 +651,15 @@ class ClipStrip(QWidget):
                     q.setBrush(QColor(DOTS["colour"]))
                     q.drawEllipse(5, 5, 9, 9)
                     q.end()
+                if c.id in group:
+                    q = QPainter(pm)
+                    q.setRenderHint(QPainter.Antialiasing)
+                    q.setPen(Qt.NoPen)
+                    q.setBrush(QColor(255, 255, 255))
+                    q.drawEllipse(76, 4, 16, 16)
+                    q.setPen(QPen(QColor(20, 20, 20), 2))
+                    q.drawPolyline([QPointF(80, 12), QPointF(83, 15), QPointF(88, 9)])
+                    q.end()
                 from PySide6.QtGui import QIcon
                 b.setIcon(QIcon(pm))
                 b.setIconSize(QSize(96, 54))
@@ -578,8 +672,19 @@ class ClipStrip(QWidget):
             self.row.addWidget(b)
         self.row.addStretch()
 
+    def lie(self, on: bool) -> None:
+        """The clips side by side (under the picture) or one above the other (beside it)."""
+        self.row.setDirection(QHBoxLayout.LeftToRight if on else QVBoxLayout.TopToBottom)
+        self.row.setAlignment(Qt.AlignVCenter if on else Qt.AlignHCenter)
+
     def _pick(self, cid: str):
         ed = self.ed
+        ids = ed._grade_ids() if getattr(ed, "colour_scope", "clip") == "group" else []
+        if ids and cid not in ids:                             # (Group: a click adds a clip or takes it out)
+            ed.apply(lambda q: q.toggle_in_group(ids[0], cid), "Group changed")
+            self._ids = []
+            self.refresh()
+            return
         ed._pick_group(cid)
         c = ed.project.clip(cid)
         if c is not None:

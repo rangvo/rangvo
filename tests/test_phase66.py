@@ -1,8 +1,7 @@
 """Phase 66: subtitles burned into a copy of a video (a file, a track inside it – text or DVD pictures – or the speech,
-any script shaped properly), from the Converter and the Player; the screen recorder's click rings."""
+any script shaped properly), from the Converter and the Player; click rings."""
 import os
 import subprocess
-import time
 
 import pytest
 
@@ -199,7 +198,9 @@ def test_converter_tab_and_player_send_it(app, tmp_path):  # noqa: F811
     pl.burn_subs_requested.connect(lambda a, b: got.append((a, b)))
     pl._current_file = lambda: v
     pl._need_file = lambda: True
-    pl.engine.tracks = lambda: [{"type": "sub", "selected": True, "external-filename": "x.srt"}]
+    pl.engine.track_id = lambda kind: 1                                 # (Phase 145b: two subtitles can show – the first one is meant)
+    pl.engine.tracks = lambda: [{"type": "sub", "id": 1, "selected": True, "external-filename": "x.srt"},
+                                {"type": "sub", "id": 2, "selected": True, "external-filename": "second.srt"}]
     pl._burn_subs()
     assert got == [(v, "x.srt")]
     pl.shutdown()
@@ -216,59 +217,10 @@ def test_click_rings(tmp_path):
     p = tmp_path / "c.ass"
     p.write_text(vsubs.clicks_ass([(0.0, 320, 180, "left")], 640, 360, duration=2.0))
     subprocess.run([_ff(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=1:r=25", "-vf",
-                    f"ass={vsubs._esc(str(p))}", "-frames:v", "5", str(tmp_path / "f%d.png")], check=True)
+                    f"ass=filename='{vsubs._esc(str(p))}'", "-frames:v", "5", str(tmp_path / "f%d.png")], check=True)
     im = Image.open(tmp_path / "f5.png").convert("RGB")
     xs = [x for x in range(240, 400) if im.getpixel((x, 180))[2] < 100]       # yellow ring across the middle
     ys = [y for y in range(100, 260) if im.getpixel((320, y))[2] < 100]
     assert xs and ys and abs((xs[0] + xs[-1]) / 2 - 320) <= 2 and abs((ys[0] + ys[-1]) / 2 - 180) <= 2
 
 
-def test_recorder_adds_click_rings_and_keeps_the_recording(tmp_path, monkeypatch):
-    from PIL import Image
-    from udp import recorder as rc
-    from udp.config import Settings
-    s = Settings()
-    s.use_gpu = False
-    src = ["-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25"]
-    r = rc.Recorder(rc.RecordOptions(output_dir=str(tmp_path), click_highlights=True, test_source=src), s)
-    r.start()
-    time.sleep(2.2)
-    r.clicks = [(1.0, 320, 180, "left"), (1.5, 100, 300, "right")]
-    steps = []
-    out = r.stop(steps.append)
-    assert out.endswith(".mp4") and steps and not r.note
-    assert not [f for f in os.listdir(tmp_path) if f.endswith(".mkv")]
-    subprocess.run([_ff(), "-v", "error", "-y", "-ss", "1.15", "-i", out, "-frames:v", "1",
-                    str(tmp_path / "r.png")], check=True)
-    im = Image.open(tmp_path / "r.png").convert("RGB")
-    assert any(im.getpixel((x, 180))[2] < 100 and im.getpixel((x, 180))[0] > 150 for x in range(300, 320))
-    # the rings fail: the recording is kept, said so
-    r2 = rc.Recorder(rc.RecordOptions(output_dir=str(tmp_path / "b"), click_highlights=True, test_source=src), s)
-    r2.start()
-    time.sleep(1.5)
-    r2.clicks = [(0.5, 10, 10, "left")]
-    monkeypatch.setattr(rc.Recorder, "_with_rings", lambda self, progress=None: (_ for _ in ()).throw(
-        RuntimeError("no libass")))
-    out2 = r2.stop()
-    assert os.path.exists(out2) and out2.endswith(".mp4") and "couldn't be added" in r2.note
-    # without clicks: no extra pass (plain copy)
-    r3 = rc.Recorder(rc.RecordOptions(output_dir=str(tmp_path / "c"), click_highlights=True, test_source=src), s)
-    r3.start()
-    time.sleep(1.2)
-    called = []
-    monkeypatch.setattr(rc.Recorder, "_with_rings", lambda self, progress=None: called.append(1))
-    assert r3.stop().endswith(".mp4") and not called
-
-
-def test_recorder_page_option(app, tmp_path):  # noqa: F811
-    from udp.config import Settings
-    from udp.gui.recorder_page import RecorderPage
-    s = Settings()
-    s.record_clicks = True
-    page = RecorderPage(s)
-    assert page.clicks.isChecked() and page.options().click_highlights
-    page.clicks.setChecked(False)
-    assert not page.options().click_highlights
-    assert "click highlights are not included" not in " ".join(
-        w.text() for w in page.findChildren(__import__("PySide6.QtWidgets", fromlist=["QLabel"]).QLabel))
-    page.close()

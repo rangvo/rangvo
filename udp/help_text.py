@@ -19,7 +19,7 @@ MORE_TIPS: dict[str, list[str]] = {
         'Removes the audio track (instant, no re-encode).',
     ],
     'images': [
-        "AI super-resolution isn't included; resizing up uses high-quality Lanczos.",
+        "Convert: resizing up uses high-quality Lanczos – for real detail on one photo, use Enhance.",
         'Used where transparency must be removed (JPG, BMP, PDF).',
     ],
     'reader': [
@@ -44,7 +44,7 @@ MORE_TIPS: dict[str, list[str]] = {
         'OCR – "Set crooked, sideways and upside-down pages straight" (on by default): leaning scans are levelled and turned pages put the right way up in the result; off, each page keeps its look and the text is still laid exactly on its words.',
         'Drop files here. Word, Excel and PowerPoint files need Microsoft Office or LibreOffice.',
         'Pictures are resized and re-compressed; text stays sharp and searchable. A new file is made next to the original.',
-        'Word keeps paragraphs, tables and pictures; very complex layouts come out approximate. Excel takes the real tables on the pages. Scanned pages have no text – run OCR first.',
+        'Word keeps paragraphs, tables and pictures; very complex layouts come out approximate. Excel takes the real tables on the pages. Scanned pages have no text – run OCR first (PDF → Word reads them by itself).',
         "Fonts can't be recognised from a picture (no OCR engine can do that); the Word file uses standard fonts with the original sizes, headings and alignment.",
     ],
     'player': [
@@ -56,10 +56,6 @@ MORE_TIPS: dict[str, list[str]] = {
     'quick': [
         'Ticked for your choice above – change any of them.',
     ],
-    'recorder': [
-        'Tip: 60 fps is smooth for games and tutorials; 120 fps needs a fast PC and GPU. Drawing on screen while recording is not included.',
-        'System sound needs a device such as “Stereo Mix” (enable it in Windows Sound settings → Recording) or a virtual audio cable.',
-    ],
 }
 
 
@@ -68,6 +64,7 @@ MORE_TIPS: dict[str, list[str]] = {
 # shortcut"): what the long tooltips said, now here – the tooltips are only the name and the key.
 FROM_TOOLTIPS: dict[str, list[str]] = {
     "finder": [
+        "Take exactly this – Shown for a result whose address gives a web page or refuses apps: its page opens in your browser, you point at the file there, and it downloads for this result.",
         "New sources: Wikisource – out-of-copyright books in many languages, Bengali and Hindi among them (choose the language, or type in that script), each as an EPUB (a PDF with Documents); LibriVox – public-domain audiobooks (the MP3s in a .zip); NASA – space photos, videos and sound. More places (the button beside Search) adds India's NCERT textbooks, the National Digital Library of India and Shodhganga (Indian theses), public-domain films, Free Music Archive and Jamendo.",
         "Pictures for all results – On: the list shows a picture of every result – covers and thumbnails from the sources, and the front page of each PDF (its first 2 MB are fetched from the file's website). Off: only the result you select is fetched (uses less data).",
         "File type – Optional. You can also type filetype:pdf (or ext:epub, type:mp3) in the search.",
@@ -75,7 +72,7 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
         "Free, legal sources – Your search words go to the ticked sources; the pictures of the results come from the results' own websites (switch “Pictures for all results” off to fetch only the one you select).",
         "Show weak matches – Results whose title, author and description share less than 60 % of your words – usually other things (a service may have matched words inside the full text, which the app can't see before downloading)",
         "Match – How many of your words are in the title / author (or its description – said in the details)",
-        "Keys – Ctrl+9 opens Find Files; Ctrl+K opens Find anything (a tool, an action or one of your files).",
+        "Keys – Ctrl+1 to Ctrl+9 open the pages, from top to bottom of the menu; Ctrl+K opens Find anything (a tool, an action or one of your files).",
         "Status – ✓ Downloaded – you have it (Open in the panel) · ⬇ – downloading now · ✓ In your folder – a file with its name is in the download folder",
         "Results as they arrive – Fast sources show first and slower ones add to the list; your ticks and the row you picked stay. What earlier searches found for the same words shows at once, marked “Found before” (kept 7 days on this PC; Sources… → Forget them empties it).",
         "Status after a quick look – The files you can see are looked at (their first 2 KB, four at a time): ✓ Real file · resumes – it is the file, and a stopped download continues · ✗ A web page – the link opens a page, not the file · Refuses apps – that website lets only browsers in (the download tries again) · ✓ In your Library – you have this book · ✓ Downloaded · identical – the same file as the publisher's (its checksum matches).",
@@ -117,6 +114,16 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
         "Field name – What the box is for – also the column name when you fill many from a spreadsheet"
     ],
     "editor": [
+        "Captions follow the video – Moved, trimmed, cut, sped up or deleted: each caption stays with the words it writes, and comes back when a cut is opened again. One moved by hand keeps its new place and still follows. Text & captions → “Captions follow the video” ties the captions of an older project in one click, or lets them go.",
+        "Tall videos – Captions stand clear of the words and buttons of Reels, Shorts and TikTok by themselves; Guides (and the Text & captions workspace) show the free part. “Pick all captions”, then change the size, font or colour once for all.",
+        "Mix in one click – Audio → Mix in one click: voices cleaned and equally loud, music under them and lower while someone speaks, −14 LUFS when saved. Every volume and point can still be changed; one Ctrl+Z takes it all back.",
+        "J, K, L – L plays forward, J backwards, K stops; J or L again plays 2, 4 and 8 times as fast (up to 2 × with the sound)",
+        "Trim tool (T) – On a cut: roll (one clip longer, the other shorter). Beside a cut: ripple (everything after moves along). A clip's upper half: slip (another part of the file, same place). Its lower half: slide (the clip moves, its neighbours make room). The monitor shows both pictures of the cut meanwhile.",
+        "Markers (M) – A named, coloured place on the ruler: M sets one, M again or a double-click names it, a right-click changes its colour or deletes it; Ctrl+← / Ctrl+→ go from one to the next. Clips snap to them.",
+        "Adjustment clip (Titles) – Its colour is put on everything under it – as long, as strong (opacity) and as big (position, crop) as the clip is",
+        "Paste attributes (Ctrl+Shift+V) – Copy a clip, select others, and choose what they get: colour, motion, speed, volume, fades, effects, balance",
+        "Earlier versions (Project menu) – The last ten kept versions of your work, at least a minute apart; Undo brings back what was there before",
+        "If a file makes the video decoder crash, only the preview starts again – Rangvo and your work stay. A file that can't be read at all shows as a card with its name.",
         "Remove “um”s – Find “um”, “uh” … in the speech and cut them out (speech to text on this PC)",
         "Captions – Word-by-word captions from the speech, in five looks",
         "Exchange with other editors: import a timeline from Premiere, Resolve, Final Cut, Kdenlive (.xml, .fcpxml, .otio, .edl); save for them; find missing files; a copy with all its files; your presets",
@@ -143,9 +150,14 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
         "Clean up a talk – A talk cleaned up: pauses and “um”s cut, the voice cleaned",
         "Music montage – Your clips and pictures cut to the music's beat",
         "Cut on the beat – Cut the clips on the music's beat",
-        "Music under voice – Turn the music down while someone speaks",
+        "Music + voice – Turn the music down while someone speaks",
         "Loudness – Measure the video's loudness and bring it to −14 LUFS (YouTube) or another target",
         "Keyframes – the ⏱ beside Position, Scale, Rotation, Opacity or Crop animates it: changes made at the playhead become keyframes; off – one value for the whole clip. The ◆ adds or removes the keyframe at the playhead.",
+        "Colour page – The controls stand right of the picture or below it (the button beside Full screen; Rangvo keeps your choice). Big picture (`) puts every panel away; again brings them back.",
+        "Clip · Group · Whole film (Colour page) – What the controls change: this clip, the clips you put together (click them in the row), or everything. The three lie on top of each other; a dot shows where something is set.",
+        "Auto (Colour page) – Looks at the clip and sets the sliders for you; change them as you like. On Group or Whole film each clip is put right on its own. One Undo takes it back.",
+        "One colour (Colour page) – Pick, then click something in the picture, such as the sky: its sliders change only that colour, faces are left alone. Range: how far it goes to its neighbours; hold the eye to see what it takes.",
+        "Sliders – Double-click a slider or its name to put it back; click the number to type.",
         "Colour wheels (Lift, Gamma, Gain) – drag towards a colour; double-click to reset.",
         "Fit – how the picture fills the frame at 100 %.",
         "My styles / My looks – your saved title styles and colour looks: apply one (a title's words stay) or save the current one.",
@@ -153,20 +165,24 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
         "Templates (project menu → New from a template) – YouTube video: voice, music and effects tracks, the voice chain on the voice, the music made room for the voice, a limiter on the master · with an intro title: the same with a 4-second title at the start · Reels / Shorts / TikTok: a tall frame and a Subtitles track ready for Text & captions → Make captions from the speech · Video podcast: two cameras, lower thirds, host and guest voices a little left and right · Square: titles and music tracks · Film 4K: three video tracks, dialogue / music / effects / ambience · Photo slideshow: photos, a title and a music track.",
         "Loudness – The whole mix is measured first, then brought to this loudness (EBU R128) with its true peak under −1 dBTP"
     ],
-    "recorder": [
-        "Show mouse clicks – Yellow = left button, blue = right, green = middle. The rings are drawn when you stop – that takes a moment (less with a graphics card).",
-        "The REC pill – It starts at the bottom centre of the screen (outside the area you record, when you record only a part); drag it anywhere and it stays there next time. Keep the REC pill out of the video (Windows 10 version 2004 and later): you see it, the recording doesn't."
-    ],
     "grabber": [
+        "Take exactly this – Point at one file, picture or video on the page in your browser and click: Rangvo downloads that one, nothing else from the page. Start it here, in the browser's right-click menu or in the extension's menu. Shift + click takes several, Esc stops. If it can't, the label at the mouse says why (a protected video, a page that wants your login). Needs the Rangvo extension 1.8 or newer.",
+        "Whole website – With the extension linked, the site is read through your browser, one page after another in the background (at most 50 pages): pages built by scripts or behind your login show their files too. Stop ends it. Without a linked browser Rangvo reads the pages itself and says so.",
         "Filters names and links. “pdf report” – must contain both words “-thumb -icon” – hide links with these words “re:\\.(jpe?g|png)$” – a regular expression",
+        "Printing – The window stays alive: a small box shows the page being sent, with Stop; after the last page the printer's driver finishes by itself (closing Rangvo waits for it). A printer that prints only black gets grey pages. A very large page is drawn at the size it has on your paper.",
+        "Big PDFs – Zoomed far in, only the part you see is drawn. Saving a big PDF happens away from the window, with Cancel (the file stays as it was).",
         "Save this page as PDF – For a web page (a judgment, an article): its article as a clean PDF; if the page builds its text with scripts, it is printed as Edge shows it. A “verify you are human” check is said plainly – then save it from your browser (the extension, or Print → Save as PDF).",
         "A video's details – Select a video row with Preview on: its real title, length, about how big the best quality is, and its picture are asked from the site (only for that row) and kept until you clear the list.",
         "Picture size – With Include images ticked: show only pictures at least this wide / tall, and of one format. The button says what it filters by.",
         "Through my browser – With the browser extension (1.7 or newer) linked, the button beside Grab lets your browser open the page in the background – pages built by scripts or behind your login give their real links – and closes it again."
     ],
     "pdf": [
+        "On this page (below the small pages) – every picture and part of the page: open it to group, rename, hide or lock them.",
+        "The tools and the open PDF – Headers, page numbers, Bates, watermark, background, paper size and labels change the PDF that is open in Edit: no new file, one Ctrl+Z there takes it back (take the tick off “Change the open PDF” for a new file). Compress, PDF → Word, Split, Protect and OCR work on what is open too, with changes you haven't saved yet, and on a photo opened on its own.",
+        "Crop page – Right-click the page, or its small picture: a frame on the open page. Drag its corners, a side or the whole frame, or pick a paper (A3 to A6, B5, Letter, Legal, Foolscap …), a photo size or your own size in mm, cm or inches. “Make it real paper size”: the page prints at exactly that size. For this page, the selected ones or all; one Ctrl+Z takes it back, and no new file is made. The rest is only hidden (“Show the whole page again” brings it back) – tick “Remove the rest for good” before you send a page whose hidden part is private.",
         "Merge – Drag the rows into the order you want (or Up / Down). Total pages shows how many pages each file has; a range in Pages that goes past the end turns red and says why.",
         "PDF → Word: Read scanned pages (OCR) – Scanned pages become real text. A PDF that mixes typed and scanned pages comes out as one Word file in the same order: typed pages converted, scanned pages read.",
+        "PDF → Word: Layout – Automatic (the default) decides page by page: a page with a background picture and a table or columns, or a scan with a border, an emblem or a ruled table, becomes Exact layout; every other page flows. Exact layout looks like the PDF: the background is one picture behind, each text lies in a text box at its place, tables are real Word tables; what you type doesn't move the rest. Editable text (flowing) keeps the background too, but the text wraps and moves down as you type, in real Word columns. In a scan, text on a curve or a slant (a seal, a stamp) stays part of the picture, and a word the reader got wrong is wrong in Word too – check names and numbers.",
         "Save as – Each converter and OCR suggests a name next to your PDF (it never writes over the PDF itself). Change it if you like; it then stays as you set it.",
         "The font note – Under the text's settings: one line (✓ the PDF's own font, ⚠ a stand-in when it isn't on this PC); the arrow opens the whole explanation and a free font to download when there is one.",
         "Background boxes – Shadows and see-through boxes (a web page saved as PDF has many) are kept at the bottom of On this page, in a group that opens with a click. Picking one on the page opens it.",
@@ -191,15 +207,22 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
         "What a click picks – Hover over the page: a faint grey dotted outline shows what a click would pick. Thin lines and small things are picked from a few pixels away; a drag starts only after the pointer moved a little, so a click never shifts anything.",
         "Rulers and grid (Ctrl+R, or right-click an empty spot) – Centimetres along the top and the left, and a faint grid every centimetre (stronger every 5) – to place and line up things by eye.",
         "On to the next page – Keep turning the mouse wheel at the end of a page (two notches) and the next page comes, at its top; at the top of a page, the page before, at its end.",
-        "Group – Select several things (Ctrl / Shift + click or a box), right-click → Group: a click on one selects them all and they move together. Right-click → Ungroup. A group lasts while the file is open (it isn't written into the PDF).",
+        "Several things at once – Shift + click adds one more thing (or takes it out). Shift + drag draws a box from anywhere, also starting on a stamp or a border: everything completely inside is selected. Drag any of them, or the empty paper between them, and all move; the arrow keys, Delete, Ctrl+C and Ctrl+D work on all. A click on one of them picks just that one.",
+        "Group (Ctrl+G) – Select several things, then Group on the right, Ctrl+G or right-click → Group: a click on one selects them all, they move, copy and delete together, also after Undo. Double-click one to pick or type in just that one. Ungroup: Ctrl+Shift+G. A group lasts while the file is open (it isn't written into the PDF).",
         "Deleting text that shares its line – When a box's text shares its line with other text (or a smaller line sits tucked under it), only its own letters are removed, one by one; if that would still touch another letter, nothing changes and the app says why.",
         "Comments and form fields – On this page lists them in their own groups (Comments and stamps, Form fields): select, move or delete them like any object. Click a group's name to flatten them all into the pages – they look the same, but can't be changed any more (Undo takes it back).",
         "Slanted text – A watermark or a stamp at an angle can be selected and changed like other text; it stays at its angle. If the new words would run off the page at that angle, nothing changes – make them shorter or smaller.",
         "A letter the PDF's font doesn't have – PDFs usually keep only the letters they used. A letter you type that isn't there comes from the closest font on this PC – only that letter; the rest keeps the PDF's own font.",
         "Runs over – When changed text now lies on another text or a picture, the message under the page says so: drag its box, or make it shorter.",
         "Remove stains – On a scanned page, select its Paper (or drag an area of the scan) and press Remove stains: coffee rings, spills, damp marks and the scanner's shadow fade to clean paper; the writing stays. Undo takes it back.",
-        "Erase area on scans – The area is filled with the paper around it, shading and grain included. With Better fill (LaMa) added in Settings → Features (93 MB, once), lines and photos continue through the area too.",
-        "Typing on a scan – After Make the text editable, the panel names the font the scan looks like (Matched: Calibri) and the words you type are drawn into the scan in its own ink and softness – still found by search.",
+        "Erase area on scans – Only the ink or the object in the area goes; the paper stays as it is, so no box shows. Box or Brush (with its size) is chosen on the right. Inside a photo or a drawing the better fill (LaMa, 93 MB, free) continues what is around it: if it isn't on this PC, the panel says so and offers it – nothing is fetched without your click.",
+        "Rebuild – For a mark that lies over a pattern, a border or a picture (Erase area → Rebuild): paint over the mark roughly, then Rebuild it. Rangvo finds the mark inside the paint, and a small AI model on this PC draws what is under it from what is close around it – a likely continuation, not the original. If it takes the wrong thing, switch Find the mark by itself off: then all you painted is drawn anew. [ and ] make the brush smaller and larger.",
+        "Stamps, seals, emblems – On a scanned page they are objects: one click selects one, then drag it, pull its handles, turn it with the round handle (or Angle), copy or delete it. Only its ink goes along, clean paper stays behind, and a line that ran under it is drawn on. Anything missed: drag a box round it, then Lift as object.",
+        "Borders, frames, lines, ornaments – Everything on a scan that isn't text is an object too: click on its ink (a border by the border itself – what lies inside it can still be clicked). A frame round a text and the text are two things: group them to move both. What was moved lies on the page as a picture.",
+        "Text on a curve or a slant – After Make the text editable, double-click the letters on a stamp, round a seal or along a ribbon (or pick ↳ Text under it in On this page), type the new words on the right and see them on the curve; Enter keeps them. A longer text gets a little narrower. A text that couldn't be read says so and stays a picture until you type it.",
+        "Delete the background – On this page → Paper, or right-click the paper, then Delete: the paper becomes white; text, stamps and photos stay. It works too when something was moved, typed or added on top.",
+        "Scans in Bengali, Hindi, English – Make the text editable finds the lines and their language by itself; borders and pictures stay a picture. A double-click on a line of a scan reads the page and opens that line. Languages… sets the language by hand. A language file that isn't on this PC is downloaded only after you say yes.",
+        "Typing on a scan – After Make the text editable, the panel names the font the scan looks like (Matched: Calibri) and the words you type are drawn into the scan in its own ink and softness – still found by search. The typing box is as large as the print; words that don't fit go on to the next line of the paragraph, and the size never changes by itself.",
         "Copy look (as Word's format painter) – Select the text whose look you want and press Copy look (or Ctrl+Shift+C): the pointer becomes a brush and every text you click takes its font, size, colour, bold and italic at once – its words and box stay; Ctrl+Z undoes each one. Esc or Copy look again stops.",
         "Paste a look later – Ctrl+Shift+V gives the last copied look to the selected text, or to several text boxes picked with Shift + click.",
         "Several PDFs – Each open PDF is a tab above the page (a dot: not saved yet); Ctrl+Tab goes to the next one. When the tabs don't all fit, the small ▾ at the end lists them all.",
@@ -252,6 +275,10 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
     ],
     "quick": [
         "The words on screen, timed to the speech (the speech model, 145 MB, is downloaded the first time)",
+        # Phase 130 – real playback
+        "Play (Space) – your video at full speed with its sound; after Make my video the original and the result play "
+        "together, with the result's sound. The cleaned voice joins a moment after the first Play; Even loudness is "
+        "done when the video is saved.",
         # Phase 108 – automatic enhancement
         "Fix colour & light – the real colours back: white walls white (some of the light's warmth kept), a red shirt "
         "red, skin skin; true blacks, soft highlights, crisper detail. Log and HDR clips (phones, Sony, Panasonic, "
@@ -266,23 +293,53 @@ FROM_TOOLTIPS: dict[str, list[str]] = {
         "are never changed.",
     ],
     "app": [
+        "The side menu can go away: Ctrl+\\ (or the button beside the name Rangvo) hides it and brings it back. While "
+        "it is hidden, rest the pointer at the window's left edge and it slides in over the page. In a small window it "
+        "folds to its icons by itself.",
+        "Pages change with a short, soft motion. To have none, switch off Animation effects in Windows (Settings → "
+        "Accessibility → Visual effects).",
         "The ? at the top of every page opens its part of Help & tips.",
-        "Next step – when a download or a recording is ready, a bar under the page offers what people usually do next: a video – Make a Short, Make it look good, Edit in the Editor; a scanned PDF – Make it searchable; a book – Read. It goes away by itself; Settings field next_steps turns it off.",
-        "Pages open at once – while you aren't using the app for a moment, it makes the bigger pages (Video & Audio, PDF Tools, Library, Player) ahead, one at a time. If the window ever stops answering for 2 seconds, the place in the app's code is written to freezes.log (in the app's data folder, never sent) – it goes into Settings → Updates & health → Make a report for the developer.",
+        "Drop anywhere – A file dropped anywhere on Quick edit, the Editor or Convert goes into what you are doing there. Only what the page can't use opens nothing: a small bar offers where it fits. On pages without a job of their own a video still plays, a book opens.",
+        "A logo, subtitles, colours on a video – Drop a logo (PNG, SVG, PDF …) on the Editor's picture: it lies there, small, to the end of the video, with handles to move it. A PDF's pages become pictures. An .srt becomes captions, each at its moment; a .cube file gives the clip its colours. On Quick edit a song becomes the music.",
+        "A picture on a PDF – Drop it on the open page in PDF Tools → Edit: it goes on the page just there. Dropped on the small pages it becomes pages of its own.",
+        "Next step – when a download or a recording is ready, a bar under the page offers what people usually do next: a video – Make a Short, Make it look good, Edit in the Editor; a scanned PDF – Make it searchable; a book – Read. It goes away by itself.",
+        "Update Rangvo – Settings → Updates & health → Check for a new Rangvo. It shows what is new; Update fetches only what has changed, checks it and starts again in the new version. If that doesn't start, the old one comes back by itself. Settings, library and downloads stay. Rangvo never looks by itself.",
+        "Pages open at once – while you aren't using the app for a moment, it makes the bigger pages (Video & Audio, PDF Tools, Library, Player) ahead, one at a time. If the window ever stops answering for a second, the place in the app's code is written to freezes.log (in the app's data folder, never sent) – it goes into Settings → Updates & health → Make a report for the developer.",
         "Find anything (Ctrl+K, or Ctrl+Shift+F) – find a tool, an action or one of your files. Tab to the box at the top of the side menu (or click the menu) and just type."
         "Two-sided by hand – A printer that prints on one side: print the front sides, put the printed stack back in the tray turned over, then print the back sides",
         "Skins – Settings → General → Skin: the new colours, icons and title bar come at once – no restart.",
         "Lists of files (Images, Convert) – Ctrl+Z brings back files taken off the list (or takes off the ones just added); Ctrl+Y does it again."
     ],
     "convert": [
+        "Pictures for a form – Images → Format & size: “Not bigger than” keeps the file under so many KB at the best quality that fits; “Print size in cm” makes 3.5 × 4.5 cm (300 dots an inch); Images → Edit → Crop shows a frame on the picture: drag it where you want, each picture keeps its own.",
         "Fill from file names – “01 - Artist - Title.mp3” → track, artist and title (only empty boxes are filled)"
     ],
     "player": [
-        "A-B loop (L): press once at the start, once at the end – it repeats that part; press again to stop"
+        "A-B loop (L): press once at the start, once at the end – it repeats that part; press again to stop",
+        "Continue watching – While nothing plays, the Player shows the films you stopped in the middle and the next episode of a series you finished; a click goes on. Right-click: remove one from the list.",
+        "Next episode – At the end of an episode (Show S01E04, 1x04, Episode 4, Class 7 …) the next one in the same folder starts after 8 seconds; Cancel or Esc: it doesn't. Off: More → Next episode by itself. A playlist goes on as ever.",
+        "What did they say? (W) – Ten seconds back, with subtitles only for that part. Press it again for ten more.",
+        "Find what was said (Ctrl+F) – Type a word and press Enter: the film goes to the place where it is said; Enter again: the next place. It searches the film's subtitles, or those made from the speech.",
+        "Subtitles from the speech – Tracks → Subtitles from the speech: made on this PC, nothing is sent. The first lines come while you watch, beginning where you are; they are kept beside the film as Film.speech.srt. The quicker way is weak in Bengali and Hindi; the better one needs more time. The voice model is downloaded once (145 or 480 MB).",
+        "Second subtitle – A second language at the top of the picture. Sound, subtitles and their delays are remembered for each film.",
+        "Sleep timer – More → Sleep timer: the sound goes down and the film stops, or it stops at the end of this film.",
+        "TV guide (E) – Channels down, hours across. Click a programme: Watch, Remind me, Record; From the beginning shows for what your provider still keeps (catch-up). A double-click watches; for a later programme it sets a reminder.",
+        "Pause live TV – Pause, go back, click the seek bar; Live goes back to now. What was sent is kept in memory, not on the disk: how long depends on the PC's memory and the channel. After a very long pause a provider may cut the line; the channel then starts again at now.",
+        "Recording TV at a time – From the guide, or right-click a channel → Record. The stream is saved as it comes, a minute early and three minutes longer, while you watch something else. Rangvo must be open and the PC on. Many logins allow one connection only: then another channel of the same login can't be watched meanwhile. The list: TV → ⋮ → Recordings and reminders.",
+        "Films, series, radio – The first list in the TV tab. Films and series need your own Xtream Codes login. Radio is a free public list (radio-browser.info), asked over the internet only when you choose Radio.",
+        "The channel before (Backspace) – Back and forth between two channels.",
+        "Lyrics – A song's words from an .lrc file with the song's name beside it (or from the song's own tag) are in Tracks and follow the song."
     ],
     "downloads": [
         "Save as article – For news stories and blog posts: the article text and its pictures, without menus and ads. What the site keeps for subscribers isn't saved this way – save those from your browser (extension: right-click → Save this article).",
         "Finished files – Point at a row: the icons at the end show the folder, or open it in Rangvo (Player, Reader, PDF Tools, Images). A double-click opens it in Rangvo; Settings → After download can make it Windows' own program instead.",
+        "Refresh link – For a link that has expired: Rangvo opens the page, you start the download there as usual, and the browser's new link continues the old download after a check that it is the same file (needs the Rangvo extension). Also for pages with a countdown or a check that you're a person: you do that in your browser, Rangvo takes the file.",
+        "The same video twice – A video keeps its own file: a second one with the same title becomes “name (1)”. A video you already have, also by another link (share link, short link), isn't downloaded again unless you say yes in Add download.",
+        "Your turn – A page with a check that you're a person, or a countdown, isn't a failed download: Rangvo opens it in your browser (one page at a time, never over a full-screen program), you pass it and start the download there, and Rangvo takes the file.",
+        "Trying again – No connection or a busy server: the download waits and is tried again by itself after 1, 5 and 15 minutes. The last message says what really happened: how many finished, what didn't and why.",
+        "Stay or go – After you add links you stay on your page, and a small bar offers to show them. Tick “Open the Downloads page afterwards” in Add download (or Settings → General) to go there each time.",
+        "Another address (mirror) – Right-click a download, or paste several links to the same file in Add download: when one address fails, the next one goes on from where it stopped.",
+        "Choose the video – When a page can't be read, Rangvo uses the stream your browser plays there. If the page plays several, right-click the download → Choose the video…",
         "Tidy video names – Names like “36K views · 12K reactions | Song | Page” are saved as “Song” (Bengali and Hindi counts too); a name that is only hashtags stays. Settings → After download turns it off."
     ],
     "library": [

@@ -18,7 +18,7 @@
 ;   engines, or by running this installer again.
 
 #define AppName "Rangvo"
-#define AppVersion "2.67.0"
+#define AppVersion "2.68.0"
 #define AppExe "Rangvo.exe"
 
 [Setup]
@@ -50,7 +50,7 @@ CloseApplications=yes
 Name: "everything"; Description: "Everything"
 Name: "readerpdf"; Description: "Reader & PDF (books, PDF tools, OCR)"
 Name: "media"; Description: "Media (downloads, player, converter)"
-Name: "creator"; Description: "Creator (media + video editor + screen recorder)"
+Name: "creator"; Description: "Creator (media + video editor)"
 Name: "custom"; Description: "Custom – tick what you want"; Flags: iscustom
 
 [Components]
@@ -61,7 +61,6 @@ Name: "reader"; Description: "Reader – books, PDFs, comics"; Types: everything
 Name: "pdf"; Description: "PDF Tools – edit, convert, OCR, sign, scan"; Types: everything readerpdf
 Name: "converter"; Description: "Converter – videos, songs and images in bulk"; Types: everything media creator; ExtraDiskSpaceRequired: 104857600
 Name: "editor"; Description: "Video editor"; Types: everything creator; ExtraDiskSpaceRequired: 152043520
-Name: "recorder"; Description: "Screen recorder"; Types: everything creator
 
 [InstallDelete]
 ; (every run of the installer writes the choice afresh)
@@ -80,7 +79,6 @@ Filename: "{app}\packs.ini"; Section: "packs"; Key: "reader"; String: "1"; Compo
 Filename: "{app}\packs.ini"; Section: "packs"; Key: "pdf"; String: "1"; Components: pdf
 Filename: "{app}\packs.ini"; Section: "packs"; Key: "converter"; String: "1"; Components: converter
 Filename: "{app}\packs.ini"; Section: "packs"; Key: "editor"; String: "1"; Components: editor
-Filename: "{app}\packs.ini"; Section: "packs"; Key: "recorder"; String: "1"; Components: recorder
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
@@ -105,3 +103,7 @@ Filename: "{app}\{#AppExe}"; Parameters: "--cleanup"; Flags: runhidden waituntil
 Type: files; Name: "{app}\packs.ini"
 Type: files; Name: "{app}\packs.ini.applied"
 Type: filesandordirs; Name: "{app}\engines"
+; (31 Dec 2026: "Update Rangvo" changes these folders over by itself – what it brought goes, too)
+Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\_update"
+Type: files; Name: "{app}\files.json"

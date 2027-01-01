@@ -1,5 +1,5 @@
 """Phase 66: subtitles burned into the picture (they show everywhere – WhatsApp, Instagram, a TV without subtitle
-support), and the click rings of the screen recorder.
+support), and the click rings of a screen recording.
 
 Subtitles come from a file (.srt, .vtt, .ass / .ssa – any encoding: UTF-8, or the Windows code page), a track inside
 the video (text tracks through libass; picture tracks – DVD / Blu-ray – laid over the video), or the speech itself
@@ -325,7 +325,7 @@ def from_speech(video: str, out_srt: str, model: str = "base", language: str = "
     return out_srt, lang, len(cue_list)
 
 
-# ------------------------------------------------------------------------------- the recorder's click rings
+# ------------------------------------------------------------------------------- the click rings of a recording
 CLICK_COLOURS = {"left": "FFC400", "right": "4F8CFF", "middle": "33D17A"}
 
 

@@ -14,7 +14,7 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps, ImageSequence
@@ -66,7 +66,8 @@ class ImageOptions:
     fmt: str = "jpg"
     quality: int = 90                    # JPG/WebP/AVIF/HEIC quality (1-100)
     # size
-    resize_mode: str = ""                # "" | "fit" (max w/h) | "exact" | "percent"
+    resize_mode: str = ""                # "" | "fit" (max w/h) | "exact" | "percent" | "fill" (exact, what doesn't fit is cut)
+    max_kb: int = 0                      # 30 Dec 2026: the file not bigger than this (forms on websites) – 0 = no limit
     width: int = 0
     height: int = 0
     percent: int = 100
@@ -76,6 +77,9 @@ class ImageOptions:
     flip_v: bool = False
     crop_aspect: str = ""                # "1:1", "16:9", "4:3", "3:2", "9:16" … centred
     crop_box: tuple[int, int, int, int] | None = None     # left, top, right, bottom
+    # 30 Dec 2026: the frame drawn on each picture – path -> (left, top, right, bottom), 0 to 1 of the picture as it is seen
+    crop_frames: dict = field(default_factory=dict)
+    crop_frac: tuple[float, float, float, float] | None = None     # … the one of the picture being done
     auto_orient: bool = True             # respect the camera's EXIF rotation
     # look
     grayscale: bool = False
@@ -164,7 +168,11 @@ def apply_edits(im: Image.Image, o: ImageOptions) -> Image.Image:
     if im.mode not in ("RGB", "RGBA", "L", "LA"):
         im = im.convert("RGBA" if ("A" in im.getbands() or im.info.get("transparency") is not None) else "RGB")
     # crop
-    if o.crop_box:
+    if o.crop_frac:
+        W, H = im.size
+        x0, y0, x1, y1 = o.crop_frac
+        im = im.crop((round(x0 * W), round(y0 * H), max(round(x0 * W) + 1, round(x1 * W)), max(round(y0 * H) + 1, round(y1 * H))))
+    elif o.crop_box:
         im = im.crop(o.crop_box)
     elif o.crop_aspect and ":" in o.crop_aspect:
         a, b = (float(x) for x in o.crop_aspect.split(":"))
@@ -193,6 +201,8 @@ def apply_edits(im: Image.Image, o: ImageOptions) -> Image.Image:
             if (o.width and o.width < W) or (o.height and o.height < H) else im
     elif o.resize_mode == "exact" and o.width and o.height:
         im = im.resize((o.width, o.height), Image.LANCZOS)
+    elif o.resize_mode == "fill" and o.width and o.height:
+        im = ImageOps.fit(im, (o.width, o.height), Image.LANCZOS, centering=(0.5, 0.5))
     # colours
     alpha = im.getchannel("A") if "A" in im.getbands() else None
     base = im.convert("RGB") if im.mode != "L" else im
@@ -318,7 +328,68 @@ def save_image(frames: list[Image.Image], path: str, o: ImageOptions, src: Image
         kw.update(save_all=True, append_images=frames[1:])
         if durations and o.fmt in ANIMATED_OUT:
             kw.update(duration=durations, loop=0)
+    if o.max_kb and len(frames) == 1 and o.fmt in LIMITED:
+        _save_under(first, path, pil_fmt, kw, o)
+        return
     first.save(path, pil_fmt, **kw)
+
+
+LIMITED = {"jpg", "webp", "avif", "heic", "png"}
+
+
+def _save_under(im: Image.Image, path: str, pil_fmt: str, kw: dict, o: ImageOptions) -> None:
+    """30 Dec 2026: the best quality that stays under o.max_kb. When even a low quality is too big, the picture is made smaller –
+    unless its size in pixels was asked for exactly; then it says so."""
+    limit = o.max_kb * 1000                              # (1 KB = 1,000 bytes: what a website counts either way fits)
+
+    def size(img, q=None):
+        buf = io.BytesIO()
+        k = dict(kw)
+        if q is not None:
+            k["quality"] = q
+            if o.fmt == "jpg":
+                k["subsampling"] = 0 if q >= 90 else 2
+        try:
+            img.save(buf, pil_fmt, **k)
+        except OSError:                                  # (Pillow's room for an "optimised" JPEG can be too small)
+            buf = io.BytesIO()
+            img.save(buf, pil_fmt, **{a: b for a, b in k.items() if a not in ("optimize", "progressive")})
+        return buf.getvalue()
+    for lean in (False, True):                           # (the photo's information can be 30 KB alone: it goes first)
+        if lean:
+            kw = {k: v for k, v in kw.items() if k not in ("exif", "icc_profile")}
+        exact = o.resize_mode in ("exact", "fill")
+        least = 12 if exact else 45
+        cur, best = im, None
+        for _ in range(24):
+            if o.fmt == "png":
+                data = size(cur)
+                best = data if len(data) <= limit else None
+            else:
+                lo, hi = least, max(least, min(100, o.quality))
+                data = size(cur, hi)
+                if len(data) <= limit:
+                    best = data
+                else:
+                    while lo < hi:                       # the highest quality that fits
+                        mid = (lo + hi) // 2
+                        data = size(cur, mid)
+                        if len(data) <= limit:
+                            best, lo = data, mid + 1
+                        else:
+                            hi = mid
+            if best is not None or exact:
+                break
+            k = max(0.5, min(0.92, (limit / max(1, len(data))) ** 0.5))
+            nw, nh = int(cur.width * k), int(cur.height * k)
+            if min(nw, nh) < 16:
+                break
+            cur = im.resize((nw, nh), Image.LANCZOS)
+        if best is not None:
+            with open(path, "wb") as f:
+                f.write(best)
+            return
+    raise ValueError(f"It can't be made smaller than {o.max_kb} KB" + (" at this exact size" if exact else ""))
 
 
 def _frames(src: Image.Image, o: ImageOptions) -> tuple[list[Image.Image], list[int]]:
@@ -342,6 +413,8 @@ def convert_file(path: str, o: ImageOptions) -> list[str]:
     pages = pdf_page_count(path) if path.lower().endswith(".pdf") else 1
     for page in range(pages):
         src = open_image(path, page)
+        if path in o.crop_frames:
+            o = replace(o, crop_frac=o.crop_frames[path])
         frames, durs = _frames(src, o)
         name = f"{stem}{f'-page{page + 1}' if pages > 1 else ''}{ext}"
         target = str(unique_path(folder, name))
@@ -365,7 +438,8 @@ def combine_pdf(paths: list[str], o: ImageOptions) -> str:
         for p in paths:
             n = pdf_page_count(p) if p.lower().endswith(".pdf") else 1
             for i in range(n):
-                im = _flatten(apply_edits(open_image(p, i), o), o.background)
+                one = replace(o, crop_frac=o.crop_frames[p]) if p in o.crop_frames else o
+                im = _flatten(apply_edits(open_image(p, i), one), o.background)
                 buf = io.BytesIO()
                 im.save(buf, "JPEG" if im.mode in ("RGB", "L") else "PNG", quality=92)
                 w_pt, h_pt = im.width * 72 / dpi, im.height * 72 / dpi
@@ -384,10 +458,12 @@ def preview(path: str, o: ImageOptions, max_side: int = 900) -> bytes:
     im = ImageOps.exif_transpose(im) if o.auto_orient else im
     im.thumbnail((max_side * 2, max_side * 2))
     po = ImageOptions(**{**asdict(o), "auto_orient": False})
-    if po.resize_mode == "exact" and po.width and po.height:
+    if path in o.crop_frames:
+        po.crop_frac = o.crop_frames[path]
+    if po.resize_mode in ("exact", "fill") and po.width and po.height:
         scale = min(1.0, max_side / max(po.width, po.height))
         po.width, po.height = max(1, int(po.width * scale)), max(1, int(po.height * scale))
-    po.resize_mode = "" if po.resize_mode != "exact" else po.resize_mode
+    po.resize_mode = "" if po.resize_mode not in ("exact", "fill") else po.resize_mode
     out = apply_edits(im, po)
     out.thumbnail((max_side, max_side))
     buf = io.BytesIO()
